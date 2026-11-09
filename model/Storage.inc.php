@@ -602,8 +602,8 @@ class Zotero_Storage {
 		
 		Zotero_DB::beginTransaction();
 		
-		$sql = "DELETE FROM storageFileItems WHERE storageFileID=?";
-		Zotero_DB::query($sql, $storageFileID, $shardID);
+		$sql = "DELETE FROM storageFileItems WHERE itemID=?";
+		Zotero_DB::query($sql, $itemID, $shardID);
 		
 		self::clearUserUsage(Zotero_Libraries::getOwner($libraryID));
 		self::deleteFileLibraryReference($storageFileID, $libraryID);
