@@ -541,6 +541,120 @@ describe('File', function () {
 		assert.equal(crypto.createHash('md5').update(response.getBody()).digest('hex'), hash);
 	});
 
+	it('should reject API key in URL for file requests', async function () {
+		let parentKey = await API.createItem('book', false, 'key');
+		let json = await API.createAttachmentItem('imported_file', [], parentKey, 'json');
+		let attachmentKey = json.key;
+
+		let fileContents = getRandomUnicodeString();
+		let hash = crypto.createHash('md5').update(fileContents).digest('hex');
+
+		let response = await API.userPost(
+			config.get('userID'),
+			`items/${attachmentKey}/file`,
+			implodeParams({
+				md5: hash,
+				filename: `test_${fileContents}`,
+				filesize: Buffer.byteLength(fileContents),
+				mtime: Date.now(),
+				contentType: 'text/plain',
+				charset: 'utf-8'
+			}),
+			['Content-Type: application/x-www-form-urlencoded', 'If-None-Match: *']
+		);
+		assert200(response);
+		let authJSON = API.getJSONFromResponse(response);
+
+		toDelete.push(hash);
+
+		response = await HTTP.post(
+			authJSON.url,
+			authJSON.prefix + fileContents + authJSON.suffix,
+			[`Content-Type: ${authJSON.contentType}`]
+		);
+		assert201(response);
+
+		response = await API.userPost(
+			config.get('userID'),
+			`items/${attachmentKey}/file`,
+			`upload=${authJSON.uploadKey}`,
+			['Content-Type: application/x-www-form-urlencoded', 'If-None-Match: *']
+		);
+		assert204(response);
+
+		let apiKey = config.get('apiKey');
+		let userID = config.get('userID');
+		let errorMessage = "API keys cannot be passed in the URL for file requests. "
+			+ "Use the Zotero-API-Key header.";
+		let fileURLs = [
+			[`users/${userID}/items/${attachmentKey}/file`, 302],
+			[`users/${userID}/items/${attachmentKey}/file/view`, 302],
+			[`users/${userID}/items/${attachmentKey}/file/view/url`, 200]
+		];
+
+		API.useAPIKey('');
+		try {
+			for (let [url, successStatus] of fileURLs) {
+				// Key in URL
+				response = await API.get(`${url}?key=${apiKey}`);
+				assert400(response);
+				assert.equal(response.getBody(), errorMessage);
+				assert.isNull(response.getHeader('Location'));
+
+				// Key in URL and header
+				response = await API.get(`${url}?key=${apiKey}`, [`Zotero-API-Key: ${apiKey}`]);
+				assert400(response);
+				assert.isNull(response.getHeader('Location'));
+
+				// Invalid key in URL is rejected before authentication
+				response = await API.get(`${url}?key=${'X'.repeat(24)}`);
+				assert400(response);
+
+				// Key in header
+				response = await API.get(url, [`Zotero-API-Key: ${apiKey}`]);
+				assert.equal(response.getStatus(), successStatus);
+			}
+
+			// Upload authorization
+			response = await API.userPost(
+				userID,
+				`items/${attachmentKey}/file?key=${apiKey}`,
+				implodeParams({
+					md5: hash,
+					filename: `test_${fileContents}`,
+					filesize: Buffer.byteLength(fileContents),
+					mtime: Date.now()
+				}),
+				['Content-Type: application/x-www-form-urlencoded', 'If-Match: ' + hash]
+			);
+			assert400(response);
+			assert.equal(response.getBody(), errorMessage);
+
+			// Group and publications file routes
+			for (let url of [
+				`groups/${config.get('ownedPrivateGroupID')}/items/${attachmentKey}/file`,
+				`groups/${config.get('ownedPrivateGroupID')}/items/${attachmentKey}/file/view`,
+				`groups/${config.get('ownedPrivateGroupID')}/items/${attachmentKey}/file/view/url`,
+				`users/${userID}/publications/items/${attachmentKey}/file`,
+				`users/${userID}/publications/items/${attachmentKey}/file/view`,
+				`users/${userID}/publications/items/${attachmentKey}/file/view/url`
+			]) {
+				response = await API.get(`${url}?key=${apiKey}`);
+				assert400(response);
+				assert.equal(response.getBody(), errorMessage);
+			}
+
+			// Key in URL still works for non-file requests
+			response = await API.get(`users/${userID}/items/${attachmentKey}?key=${apiKey}`);
+			assert200(response);
+			response = await API.get(`users/${userID}/items?key=${apiKey}`);
+			assert200(response);
+		}
+		finally {
+			API.useAPIKey(apiKey);
+		}
+	});
+
 	// PHP: testAddFilePartial
 	it('should add file with partial update', async function () {
 		let { execSync } = await import('child_process');

@@ -236,8 +236,12 @@ class ApiController extends Controller {
 			if (!empty($_SERVER['HTTP_ZOTERO_API_KEY'])) {
 				$key = $_SERVER['HTTP_ZOTERO_API_KEY'];
 			}
-			// Allow ?key=<apikey>
+			// Allow ?key=<apikey>, except on file endpoints, where URLs are easily shared
 			if (isset($_GET['key'])) {
+				if (!empty($extra['file'])) {
+					$this->e400("API keys cannot be passed in the URL for file requests. "
+						. "Use the Zotero-API-Key header.");
+				}
 				if (!$key) {
 					$key = $_GET['key'];
 				}

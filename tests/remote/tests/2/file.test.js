@@ -135,9 +135,10 @@ describe('Files (API v2)', function () {
 		for (let exclude of ['md5', 'filename', 'filesize', 'mtime']) {
 			let response = await API.userPost(
 				config.get('userID'),
-				`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+				`items/${attachmentKey}/file`,
 				implodeParams(fileParams, [exclude]),
 				[
+					`Zotero-API-Key: ${config.get('apiKey')}`,
 					'Content-Type: application/x-www-form-urlencoded',
 					'If-None-Match: *'
 				]
@@ -150,9 +151,10 @@ describe('Files (API v2)', function () {
 		// Invalid If-Match
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			fileParamsStr,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				`If-Match: ${crypto.createHash('md5').update('invalidETag').digest('hex')}`
 			]
@@ -162,18 +164,19 @@ describe('Files (API v2)', function () {
 		// Missing If-None-Match
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			fileParamsStr,
-			['Content-Type: application/x-www-form-urlencoded']
+			[`Zotero-API-Key: ${config.get('apiKey')}`, 'Content-Type: application/x-www-form-urlencoded']
 		);
 		assert428(response);
 
 		// Invalid If-None-Match
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			fileParamsStr,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: invalidETag'
 			]
@@ -206,7 +209,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -216,6 +219,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -242,18 +246,19 @@ describe('Files (API v2)', function () {
 		// No If-None-Match
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
-			['Content-Type: application/x-www-form-urlencoded']
+			[`Zotero-API-Key: ${config.get('apiKey')}`, 'Content-Type: application/x-www-form-urlencoded']
 		);
 		assert428(response);
 
 		// Invalid upload key
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			'upload=invalidUploadKey',
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -262,9 +267,10 @@ describe('Files (API v2)', function () {
 
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -308,7 +314,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization with params=1
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -319,6 +325,7 @@ describe('Files (API v2)', function () {
 				params: 1
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -354,9 +361,10 @@ describe('Files (API v2)', function () {
 		//
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -407,7 +415,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -417,6 +425,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -437,9 +446,10 @@ describe('Files (API v2)', function () {
 		// Register upload
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -449,7 +459,7 @@ describe('Files (API v2)', function () {
 		// Now try to upload the same file again - should return 'exists'
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -459,6 +469,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				`If-Match: ${hash}`
 			]
@@ -471,7 +482,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization for existing file with different filename (Unicode test)
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename + '等', // Unicode 1.1 character, to test signature generation
@@ -481,6 +492,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				`If-Match: ${hash}`
 			]
@@ -516,7 +528,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -526,6 +538,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -546,9 +559,10 @@ describe('Files (API v2)', function () {
 		// Register upload
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -559,7 +573,7 @@ describe('Files (API v2)', function () {
 		let updatedFilename = filename + '等';
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: updatedFilename,
@@ -569,6 +583,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				`If-Match: ${hash}`
 			]
@@ -578,7 +593,8 @@ describe('Files (API v2)', function () {
 		// Get in view mode
 		response = await API.userGet(
 			config.get('userID'),
-			`items/${attachmentKey}/file/view?key=${config.get('apiKey')}`
+			`items/${attachmentKey}/file/view`,
+			[`Zotero-API-Key: ${config.get('apiKey')}`]
 		);
 		assert302(response);
 		let location = response.getHeader('Location');
@@ -594,7 +610,8 @@ describe('Files (API v2)', function () {
 		// Get in download mode
 		response = await API.userGet(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`
+			`items/${attachmentKey}/file`,
+			[`Zotero-API-Key: ${config.get('apiKey')}`]
 		);
 		assert302(response);
 		location = response.getHeader('Location');
@@ -635,7 +652,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -645,6 +662,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -665,9 +683,10 @@ describe('Files (API v2)', function () {
 		// Register upload
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -717,9 +736,10 @@ describe('Files (API v2)', function () {
 
 			response = await API.userPost(
 				config.get('userID'),
-				`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+				`items/${attachmentKey}/file`,
 				implodeParams(fileParams),
 				[
+					`Zotero-API-Key: ${config.get('apiKey')}`,
 					'Content-Type: application/x-www-form-urlencoded',
 					`If-Match: ${currentOldHash}`
 				]
@@ -745,9 +765,9 @@ describe('Files (API v2)', function () {
 			// Upload patch file
 			response = await API.userPatch(
 				config.get('userID'),
-				`items/${attachmentKey}/file?key=${config.get('apiKey')}&algorithm=${algo}&upload=${json.uploadKey}`,
+				`items/${attachmentKey}/file?algorithm=${algo}&upload=${json.uploadKey}`,
 				patch,
-				[`If-Match: ${currentOldHash}`]
+				[`Zotero-API-Key: ${config.get('apiKey')}`, `If-Match: ${currentOldHash}`]
 			);
 			assert204(response);
 
@@ -773,7 +793,8 @@ describe('Files (API v2)', function () {
 			// Verify file on S3
 			response = await API.userGet(
 				config.get('userID'),
-				`items/${attachmentKey}/file?key=${config.get('apiKey')}`
+				`items/${attachmentKey}/file`,
+				[`Zotero-API-Key: ${config.get('apiKey')}`]
 			);
 			assert302(response);
 			let location = response.getHeader('Location');
@@ -812,7 +833,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -822,6 +843,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -843,9 +865,10 @@ describe('Files (API v2)', function () {
 		// Register upload
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			`upload=${json.uploadKey}`,
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -855,7 +878,8 @@ describe('Files (API v2)', function () {
 		// The file should be accessible on the item at the old-style location
 		response = await API.userGet(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`
+			`items/${attachmentKey}/file`,
+			[`Zotero-API-Key: ${config.get('apiKey')}`]
 		);
 		assert302(response);
 		let location = response.getHeader('Location');
@@ -875,7 +899,7 @@ describe('Files (API v2)', function () {
 
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${key2}/file?key=${config.get('apiKey')}`,
+			`items/${key2}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -885,6 +909,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -897,7 +922,8 @@ describe('Files (API v2)', function () {
 		// Get in download mode
 		response = await API.userGet(
 			config.get('userID'),
-			`items/${key2}/file?key=${config.get('apiKey')}`
+			`items/${key2}/file`,
+			[`Zotero-API-Key: ${config.get('apiKey')}`]
 		);
 		assert302(response);
 		location = response.getHeader('Location');
@@ -921,7 +947,7 @@ describe('Files (API v2)', function () {
 		let contentType2 = 'application/x-custom';
 		response = await API.userPost(
 			config.get('userID'),
-			`items/${key3}/file?key=${config.get('apiKey')}`,
+			`items/${key3}/file`,
 			implodeParams({
 				md5: hash,
 				filename: 'test2.txt',
@@ -930,6 +956,7 @@ describe('Files (API v2)', function () {
 				contentType: contentType2
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
@@ -942,7 +969,8 @@ describe('Files (API v2)', function () {
 		// Get in download mode
 		response = await API.userGet(
 			config.get('userID'),
-			`items/${key3}/file?key=${config.get('apiKey')}`
+			`items/${key3}/file`,
+			[`Zotero-API-Key: ${config.get('apiKey')}`]
 		);
 		assert302(response);
 		location = response.getHeader('Location');
@@ -979,7 +1007,7 @@ describe('Files (API v2)', function () {
 		// Get upload authorization
 		let response = await API.userPost(
 			config.get('userID'),
-			`items/${attachmentKey}/file?key=${config.get('apiKey')}`,
+			`items/${attachmentKey}/file`,
 			implodeParams({
 				md5: hash,
 				filename: filename,
@@ -989,6 +1017,7 @@ describe('Files (API v2)', function () {
 				charset: charset
 			}),
 			[
+				`Zotero-API-Key: ${config.get('apiKey')}`,
 				'Content-Type: application/x-www-form-urlencoded',
 				'If-None-Match: *'
 			]
