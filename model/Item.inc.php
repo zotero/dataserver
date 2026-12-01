@@ -5234,20 +5234,22 @@ class Zotero_Item extends Zotero_DataObject {
 		
 		$itemURI = Zotero_URI::getItemURI($this);
 		
-		$relations = Zotero_Relations::getByURIs($this->libraryID, $itemURI);
-		$relations = array_map(function ($rel) {
-			return [$rel->predicate, $rel->object];
-		}, $relations);
+		$relations = [];
+		$seen = [];
+		foreach (Zotero_Relations::getByURIs($this->libraryID, $itemURI) as $rel) {
+			$relations[] = [$rel->predicate, $rel->object];
+			$seen[$rel->predicate][$rel->object] = true;
+		}
 		
 		// Related items are bidirectional, so include any with this item as the object
 		$reverseRelations = Zotero_Relations::getByURIs(
 			$this->libraryID, false, Zotero_Relations::$relatedItemPredicate, $itemURI
 		);
 		foreach ($reverseRelations as $rel) {
-			$r = [$rel->predicate, $rel->subject];
 			// Only add if not already added in other direction
-			if (!in_array($r, $relations)) {
-				$relations[] = $r;
+			if (!isset($seen[$rel->predicate][$rel->subject])) {
+				$relations[] = [$rel->predicate, $rel->subject];
+				$seen[$rel->predicate][$rel->subject] = true;
 			}
 		}
 		
