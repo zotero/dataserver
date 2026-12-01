@@ -101,7 +101,8 @@ class Zotero_Relations extends Zotero_ClassicDataObjects {
 			throw new Exception("No values provided");
 		}
 		
-		$sql = "SELECT relationID FROM relations WHERE libraryID=?";
+		$sql = "SELECT relationID AS id, libraryID, subject, predicate, object "
+			. "FROM relations WHERE libraryID=?";
 		$params = array($libraryID);
 		if ($subject) {
 			$sql .= " AND subject=?";
@@ -115,7 +116,7 @@ class Zotero_Relations extends Zotero_ClassicDataObjects {
 			$sql .= " AND object=?";
 			$params[] = $object;
 		}
-		$rows = Zotero_DB::columnQuery(
+		$rows = Zotero_DB::query(
 			$sql, $params, Zotero_Shards::getByLibraryID($libraryID)
 		);
 		if (!$rows) {
@@ -123,11 +124,8 @@ class Zotero_Relations extends Zotero_ClassicDataObjects {
 		}
 		
 		$toReturn = array();
-		foreach ($rows as $id) {
-			$relation = new Zotero_Relation;
-			$relation->libraryID = $libraryID;
-			$relation->id = $id;
-			$toReturn[] = $relation;
+		foreach ($rows as $row) {
+			$toReturn[] = Zotero_Relation::fromRow($row);
 		}
 		return $toReturn;
 	}

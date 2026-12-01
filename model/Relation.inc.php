@@ -34,6 +34,24 @@ class Zotero_Relation {
 	private $loaded;
 	
 	
+	/**
+	 * Create an already-loaded relation from a row with id, libraryID, subject,
+	 * predicate, and object columns
+	 *
+	 * @return Zotero_Relation
+	 */
+	public static function fromRow(array $row) {
+		$relation = new Zotero_Relation;
+		$relation->id = $row['id'];
+		$relation->libraryID = $row['libraryID'];
+		$relation->subject = $row['subject'];
+		$relation->predicate = $row['predicate'];
+		$relation->object = $row['object'];
+		$relation->loaded = true;
+		return $relation;
+	}
+	
+	
 	public function __get($field) {
 		if ($this->id && !$this->loaded) {
 			$this->load();

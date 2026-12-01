@@ -288,6 +288,56 @@ describe('Relations', function () {
 		assert.lengthOf(Object.keys(data.relations), 0);
 	});
 
+	it('should return many related items in both directions', async function () {
+		let userID = config.get('userID');
+		let uriPrefix = `http://zotero.org/users/${userID}/items/`;
+		let mainKey = API.generateKey();
+		let mainURI = uriPrefix + mainKey;
+		let outKeys = Array.from({ length: 50 }, () => API.generateKey());
+		let inKeys = Array.from({ length: 50 }, () => API.generateKey());
+		let template = await API.getItemTemplate('book');
+		let makeItem = (key, relations) => ({ ...template, key, version: 0, relations });
+		
+		// Main item relates to all of outKeys
+		let response = await API.postItems([
+			makeItem(mainKey, { 'dc:relation': outKeys.map(k => uriPrefix + k) })
+		]);
+		assert200ForObject(response);
+		
+		// The first five of outKeys also relate back to the main item, so they're stored in both
+		// directions and must appear only once
+		response = await API.postItems(outKeys.map((k, i) => makeItem(
+			k, i < 5 ? { 'dc:relation': mainURI } : {}
+		)));
+		assert200(response);
+		assert.lengthOf(Object.keys(API.getJSONFromResponse(response).success), 50);
+		
+		// All of inKeys relate to the main item
+		response = await API.postItems(inKeys.map(k => makeItem(k, { 'dc:relation': mainURI })));
+		assert200(response);
+		assert.lengthOf(Object.keys(API.getJSONFromResponse(response).success), 50);
+		
+		let expected = [...outKeys, ...inKeys].map(k => uriPrefix + k).sort();
+		
+		let json = (await API.getItem(mainKey, 'json')).data;
+		assert.sameMembers(Object.keys(json.relations), ['dc:relation']);
+		assert.deepEqual([...json.relations['dc:relation']].sort(), expected);
+		
+		// Multi-item response
+		let keys = [mainKey, outKeys[0], outKeys[10], inKeys[0]];
+		response = await API.userGet(userID, `items?itemKey=${keys.join(',')}`);
+		assert200(response);
+		let items = {};
+		for (let item of API.getJSONFromResponse(response)) {
+			items[item.key] = item.data;
+		}
+		assert.sameMembers(Object.keys(items), keys);
+		assert.deepEqual([...items[mainKey].relations['dc:relation']].sort(), expected);
+		for (let key of keys.slice(1)) {
+			assert.deepEqual(items[key].relations, { 'dc:relation': mainURI });
+		}
+	});
+	
 	//
 	// Collections
 	//
