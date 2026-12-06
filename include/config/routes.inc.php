@@ -6,6 +6,24 @@ $router = new Router();
 
 $router->map('/', ['controller' => 'Api', 'action' => 'noop']);
 
+// Semantic client endpoints (normal API authorization)
+$router->map('/users/i:objectUserID/items/:objectKey/sdt', ['controller'=>'Sdt','action'=>'download']);
+$router->map('/groups/i:objectGroupID/items/:objectKey/sdt', ['controller'=>'Sdt','action'=>'download']);
+$router->map('/users/i:objectUserID/items/:objectKey/embeddings', ['controller'=>'Embeddings','action'=>'download']);
+$router->map('/groups/i:objectGroupID/items/:objectKey/embeddings', ['controller'=>'Embeddings','action'=>'download']);
+$router->map('/users/i:objectUserID/embeddings', ['controller' => 'Embeddings', 'action' => 'changes']);
+$router->map('/groups/i:objectGroupID/embeddings', ['controller' => 'Embeddings', 'action' => 'changes']);
+$router->map('/users/i:objectUserID/search', ['controller' => 'SemanticSearch', 'action' => 'search']);
+$router->map('/groups/i:objectGroupID/search', ['controller' => 'SemanticSearch', 'action' => 'search']);
+
+// Semantic processor endpoints use the existing API superuser authentication.
+$router->map('/sdt/lookup', ['controller' => 'Sdt', 'action' => 'lookup']);
+$router->map('/sdt/register', ['controller' => 'Sdt', 'action' => 'register']);
+$router->map('/embeddings/attachments/lookup', ['controller' => 'Embeddings', 'action' => 'lookupAttachment']);
+$router->map('/embeddings/attachments/register', ['controller' => 'Embeddings', 'action' => 'registerAttachment']);
+$router->map('/embeddings/libraries/i:objectLibraryID/process', ['controller' => 'Embeddings', 'action' => 'process']);
+$router->map('/embeddings/libraries/i:objectLibraryID/index', ['controller' => 'SemanticSearch', 'action' => 'indexing']);
+
 // Global items
 $router->map('/globalitems', ['controller' => 'GlobalItems', 'extra' => ['globalItems' => true]]);
 $router->map('/globalitems/:objectGlobalItemID/items', ['controller' => 'Items', 'extra' => ['globalItems' => true]]);

@@ -719,6 +719,9 @@ trait Zotero_DataObjects {
 		self::unload($obj->id);
 		
 		if ($deleted) {
+			if ($type == 'item') {
+				Zotero_SemanticSearch::queueRefresh($libraryID, [$key]);
+			}
 			// If the attachment item was successfully deleted, check
 			// if other items are using this storageFileID,
 			// and if not, delete the row with storageFileID and libraryID from
