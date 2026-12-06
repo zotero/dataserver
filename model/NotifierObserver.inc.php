@@ -61,6 +61,12 @@ class Zotero_NotifierObserver {
 			case "modify":
 				$event = "topicUpdated";
 				break;
+
+			case "embeddings":
+				// Wake an active embedding sync on the library topic. Pull from the saved cursor,
+				// even if this hint names a later version. Reconnect can recover missed hints.
+				$event = "embeddingsUpdated";
+				break;
 			
 			case "delete":
 				$event = "topicDeleted";

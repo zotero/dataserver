@@ -1062,6 +1062,7 @@ class ItemsController extends ApiController {
 				if (!empty($storageFileID)) {
 					Zotero_Storage::updateFileItemInfo($item, $storageFileID, $info);
 					Zotero_DB::commit();
+					Zotero_LibraryEmbeddingModels::sourceChanged((int) $item->libraryID,0,fileKey: $item->key);
 					
 					StatsD::increment("storage.upload.existing", 1);
 					
@@ -1193,6 +1194,7 @@ class ItemsController extends ApiController {
 				Zotero_Storage::markUploadAsCompleted($uploadKey);
 				
 				Zotero_DB::commit();
+				Zotero_LibraryEmbeddingModels::sourceChanged((int) $item->libraryID,0,fileKey: $item->key);
 				
 				header("HTTP/1.1 204 No Content");
 				header("Last-Modified-Version: " . $item->version);
@@ -1246,6 +1248,7 @@ class ItemsController extends ApiController {
 				Zotero_Storage::markUploadAsCompleted($uploadKey);
 				
 				Zotero_DB::commit();
+				Zotero_LibraryEmbeddingModels::sourceChanged((int) $item->libraryID,0,fileKey: $item->key);
 				
 				header("HTTP/1.1 204 No Content");
 				exit;

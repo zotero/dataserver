@@ -138,7 +138,7 @@ class ApiController extends Controller {
 			header("Access-Control-Allow-Origin: *");
 			header("Access-Control-Allow-Methods: HEAD, GET, POST, PUT, PATCH, DELETE");
 			header("Access-Control-Allow-Headers: Authorization, Content-Type, If-Match, If-None-Match, If-Modified-Since-Version, If-Unmodified-Since-Version, Zotero-API-Key, Zotero-API-Version, Zotero-Schema-Version, Zotero-Write-Token");
-			header("Access-Control-Expose-Headers: Backoff, ETag, Last-Modified-Version, Link, Retry-After, Total-Results, Zotero-API-Version, Zotero-Full-Text-Reindexing, Zotero-TTS-Standard-Credits-Remaining, Zotero-TTS-Premium-Credits-Remaining, Zotero-TTS-Dev");
+			header("Access-Control-Expose-Headers: Backoff, ETag, Last-Modified-Version, Last-Modified-Embeddings-Version, Zotero-Embedding-Models, Zotero-Covered-Library-Version, Link, Retry-After, Total-Results, Zotero-API-Version, Zotero-Full-Text-Reindexing, Zotero-TTS-Standard-Credits-Remaining, Zotero-TTS-Premium-Credits-Remaining, Zotero-TTS-Dev");
 			header("Access-Control-Max-Age: 86400");
 		}
 		
@@ -1517,6 +1517,7 @@ class ApiController extends Controller {
 			
 			// PHP completes these automatically
 			case 201:
+			case 202:
 			case 204:
 			case 300:
 			case 304:
@@ -1567,6 +1568,10 @@ class ApiController extends Controller {
 							]
 						]
 					);
+					if ($this->responseCode < 300 && in_array($this->name, ['Items', 'Tags']) && !$this->fileMode) {
+						Zotero_LibraryEmbeddingModels::sourceChanged((int) $this->objectLibraryID,
+							(int) Zotero_Libraries::getOriginalVersion($this->objectLibraryID), (int) $this->libraryVersion);
+					}
 				}
 			}
 		}

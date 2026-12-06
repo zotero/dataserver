@@ -586,6 +586,7 @@ class Zotero_Libraries {
 		self::updateVersionAndTimestamp($libraryID);
 		
 		Zotero_Notifier::trigger("clear", "library", $libraryID);
+		Zotero_SemanticSearch::queueRefresh($libraryID);
 		
 		Zotero_DB::commit();
 	}
