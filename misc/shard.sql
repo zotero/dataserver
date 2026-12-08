@@ -330,6 +330,7 @@ CREATE TABLE `libraryEmbeddingModels` (
   `libraryID` int unsigned NOT NULL,
   `modelVersion` int unsigned NOT NULL,
   `coveredLibraryVersion` int unsigned DEFAULT NULL, -- Metadata versions fully checked through this point. NULL means unknown.
+  `generationPriority` tinyint unsigned DEFAULT NULL, -- Assigned on demand: 1 live, 2 backfill, 3 upgrade.
   `indexTargetVersion` int unsigned DEFAULT NULL,
   `clientLastDemand` timestamp NULL DEFAULT NULL,
   `indexLastDemand` timestamp NULL DEFAULT NULL,
@@ -339,6 +340,7 @@ CREATE TABLE `libraryEmbeddingModels` (
   PRIMARY KEY (`libraryID`, `modelVersion`),
   -- NULL permits multiple unselected models. A single 1 selects the serving model for this library.
   UNIQUE KEY `selection` (`libraryID`, `indexSelected`),
+  CHECK (`generationPriority` BETWEEN 1 AND 3),
   CHECK (`indexSelected` IS NULL OR (`indexSelected` = 1 AND `indexCacheID` IS NOT NULL)),
   CHECK (`indexCacheID` IS NOT NULL OR `indexEmbeddingsVersion` = 0)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;

@@ -16,8 +16,8 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->aws = Z_Core::$AWS;
 		setTestAWSSDK($this->mockQueue(function () {}));
 		$this->shard = Zotero_Shards::getByLibraryID(Zotero_Users::getLibraryIDFromUserID($config['userID']));
-		foreach (['SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION','SEMANTIC_SEARCH_RETENTION_SECONDS','SEMANTIC_PROCESSOR_QUEUE_URL','SEMANTIC_SEARCH_QUEUE_URL'] as $name) $this->original[$name] = Z_CONFIG::$$name;
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/processing.fifo';
+		foreach (['SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION','SEMANTIC_SEARCH_RETENTION_SECONDS','SEMANTIC_PROCESSOR_QUEUE_URLS','SEMANTIC_SEARCH_QUEUE_URL'] as $name) $this->original[$name] = Z_CONFIG::$$name;
+		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
 		Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL = '';
 		$this->originalModels = Z_CONFIG::$EMBEDDING_MODELS;
 		Z_CONFIG::$EMBEDDING_MODELS = [1 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3], 2 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3]];
@@ -453,6 +453,31 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertNull($this->page(['modelVersion'=>2])['acknowledgement']);
 		Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = null;
 		$this->assertSame(2, $this->enroll());
+	}
+
+	public function testSearchReassignsAnOrphanedUpgradeAndQueuesTheNextModelBelowIt() {
+		$library = $this->libraryID;
+		$shard = $this->shard;
+		$jobs = [];
+		setTestAWSSDK($this->mockQueue(function ($command) use (&$jobs) {
+			$this->assertFalse(Zotero_DB::transactionInProgress());
+			$jobs[] = [json_decode($command['MessageBody'])->modelVersion, $command['QueueUrl']];
+		}));
+		Zotero_DB::query('DELETE FROM libraryEmbeddingModels WHERE libraryID=?',$library,$shard);
+		Zotero_LibraryEmbeddingModels::request($library,1);
+		Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 2;
+		$this->assertSame(2,$this->enroll());
+		// Desktop stops requesting the only other build. The next search is still within the refresh hour.
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=? AND modelVersion=1',$library,$shard);
+		$this->assertSame(2,$this->enroll());
+		$this->assertSame(2,$this->enroll());
+		// Reactivate search with no desktop demand. Model 2 and its upgrade are admitted together.
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexLastDemand=NOW()-INTERVAL 100 DAY WHERE libraryID=? AND indexSelected=1',$library,$shard);
+		Z_CONFIG::$EMBEDDING_MODELS[3] = Z_CONFIG::$EMBEDDING_MODELS[2];
+		Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 3;
+		$this->assertSame(2,$this->enroll());
+		$this->assertSame([[1,TEST_GENERATION_QUEUES[2]], [2,TEST_GENERATION_QUEUES[3]],
+			[2,TEST_GENERATION_QUEUES[2]], [2,TEST_GENERATION_QUEUES[2]], [3,TEST_GENERATION_QUEUES[3]]], $jobs);
 	}
 
 	public function testEvictionDetachesBothCachesAndFencesTheOldReceipt() {

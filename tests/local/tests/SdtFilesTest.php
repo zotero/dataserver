@@ -75,7 +75,7 @@ class SdtFilesTest extends \PHPUnit\Framework\TestCase {
 	// Repeating the request can coalesce. Replacing the file must enqueue new work.
 	public function testInteractiveAdmissionUsesStableSourceGroupingAndRejectsSharedQueues() {
 		$queue = Z_CONFIG::$SDT_QUEUE_URL;
-		$background = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL;
+		$background = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS;
 		Z_CONFIG::$SDT_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/interactive.fifo';
 
 		try {
@@ -91,14 +91,32 @@ class SdtFilesTest extends \PHPUnit\Framework\TestCase {
 			}
 			$this->assertSame($ids[0],$ids[1]);
 			$this->assertNotSame($ids[0],$ids[2]);
-			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = Z_CONFIG::$SDT_QUEUE_URL;
+			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
+			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS[3] = Z_CONFIG::$SDT_QUEUE_URL;
 			try {
 				Zotero_SdtFiles::requestSDT($this->libraryID,'ABCD2345',$this->sourceHash);
 				$this->fail('Interactive and background queues must differ');
 			}
-			catch (Exception $e) { $this->assertSame('Separate interactive SDT queue required',$e->getMessage()); }
+			catch (Exception $e) { $this->assertSame('Separate semantic FIFOs required',$e->getMessage()); }
 		}
-		finally { Z_CONFIG::$SDT_QUEUE_URL=$queue; Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL=$background; }
+		finally { Z_CONFIG::$SDT_QUEUE_URL=$queue; Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS=$background; }
+	}
+
+	public function testGenerationRequiresThreeDistinctFifos() {
+		$original = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS;
+		try {
+			foreach ([[1=>TEST_GENERATION_QUEUES[1]], [1=>TEST_GENERATION_QUEUES[2]] + TEST_GENERATION_QUEUES] as $invalid) {
+				Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = $invalid;
+				try {
+					Zotero_LibraryEmbeddingModels::validateQueueConfig();
+					$this->fail('Incomplete or shared generation queues must be rejected');
+				}
+				catch (Exception $e) {
+					$this->assertContains($e->getMessage(), ['Configure all three generation FIFOs','Separate semantic FIFOs required']);
+				}
+			}
+		}
+		finally { Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = $original; }
 	}
 
 	public function testStoredWinnerIsReusableAndSourceIsRechecked() {

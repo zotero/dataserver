@@ -282,7 +282,7 @@ class Zotero_ItemEmbeddings {
 			$after = $body->after ?? null;
 			// If edit 102 is queued before 101 and SQL coverage is 100, scan (100, 102] for both edits.
 			// A continuation keeps its original range.
-			// During the first baseline, live edits keep their own ranges so they can run between pages.
+			// Edits during the first backfill keep their own ranges.
 			// If that first scan was never queued, adding an item at version 101 leaves versions 1–100 unscanned.
 			if (!$after && !isset($body->itemKeys)) {
 				if ($since > 0 && $state['coveredLibraryVersion'] !== null) $since = min($upper,(int)$state['coveredLibraryVersion']);
@@ -527,9 +527,11 @@ class Zotero_ItemEmbeddings {
 		}
 		if ($page->final) {
 			// Every confirmed pass advances SQL coverage. Only the named ES preparation can pin its target.
-			Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=GREATEST(IFNULL(coveredLibraryVersion,0),?),
+			// Promote at the scan's fixed target. Later edits do not postpone live priority.
+			Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=IF(coveredLibraryVersion IS NULL,?,generationPriority),
+				coveredLibraryVersion=GREATEST(IFNULL(coveredLibraryVersion,0),?),
 				indexTargetVersion=IF(indexCacheID=? AND indexSelected IS NULL, COALESCE(indexTargetVersion,?),indexTargetVersion)
-				WHERE libraryID=? AND modelVersion=?',[$page->upperVersion,$page->indexCacheID ?? null,$publication,$libraryID,$model],$shard);
+				WHERE libraryID=? AND modelVersion=?',[Zotero_LibraryEmbeddingModels::LIVE,$page->upperVersion,$page->indexCacheID ?? null,$publication,$libraryID,$model],$shard);
 		}
 		return true;
 	}

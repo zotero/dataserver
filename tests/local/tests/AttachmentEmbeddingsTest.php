@@ -15,9 +15,9 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 	public function setUp(): void {
 		require 'include/config.inc.php';
 		$this->shard = Zotero_Shards::getByLibraryID(Zotero_Users::getLibraryIDFromUserID($config['userID']));
-		foreach (['SEMANTIC_SEARCH_QUEUE_URL','SEMANTIC_PROCESSOR_QUEUE_URL','S3_BUCKET_SDT','S3_BUCKET_EMBEDDINGS'] as $name) $this->original[$name] = Z_CONFIG::$$name;
+		foreach (['SEMANTIC_SEARCH_QUEUE_URL','SEMANTIC_PROCESSOR_QUEUE_URLS','S3_BUCKET_SDT','S3_BUCKET_EMBEDDINGS'] as $name) $this->original[$name] = Z_CONFIG::$$name;
 		Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL = '';
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/processing.fifo';
+		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
 		$this->originalModels = Z_CONFIG::$EMBEDDING_MODELS;
 		Z_CONFIG::$EMBEDDING_MODELS = [1 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3], 2 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3]];
 		Z_CONFIG::$S3_BUCKET_SDT = 'sdt-test';
@@ -27,7 +27,7 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			$user = 1000000000 + $lib; $this->users[] = $user;
 			Zotero_DB::query('INSERT INTO users (userID,libraryID,username) VALUES (?,?,?)', [$user, $lib, 'attachment-test-' . $lib]);
 			Zotero_DB::query('UPDATE shardLibraries SET version=1 WHERE libraryID=?',$lib,$this->shard);
-			Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,1,NOW())',$lib, $this->shard);
+			Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,1,NOW(),2)',$lib, $this->shard);
 			$id = Zotero_ID::get('items'); $this->items[] = $id;
 			Zotero_DB::query("INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version,dateAdded,dateModified,serverDateModified) VALUES (?,?,14,'ABCD2345',1,NOW(),NOW(),NOW())", [$id, $lib], $this->shard);
 		}
@@ -301,8 +301,8 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			'scanLimit'=>1,'maxItems'=>1,'regularItems'=>true,'maxResponseBytes'=>4096]);
 		$this->assertSame([], $page['items']);
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NOW()-INTERVAL 2 DAY WHERE libraryID=?',$lib,$shard);
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) '
-			. 'SELECT libraryID,2,clientLastDemand-INTERVAL 1 SECOND FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) '
+			. 'SELECT libraryID,2,clientLastDemand-INTERVAL 1 SECOND,3 FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
 		Zotero_DB::query('UPDATE items I JOIN libraryEmbeddingModels M ON M.libraryID=I.libraryID AND M.modelVersion=1 '
 			. 'SET I.serverDateModified=M.clientLastDemand + INTERVAL ? SECOND WHERE I.itemID=?',
 			[Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS,$id],$shard);
@@ -310,8 +310,15 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			[$this->fileID,$id,$binding['mtime'],$binding['size']],$shard);
 		$notify = fn() => Zotero_LibraryEmbeddingModels::sourceChanged($lib,0,fileKey:'ABCD2345');
 		$this->mock->append(new \Aws\Result(['MessageId'=>'in-flight']), new \Aws\Result(['MessageId'=>'covered']));
+		// A retained row from before queue routing can receive an upload before desktop renews demand.
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=NULL WHERE libraryID=? AND modelVersion=1',$lib,$shard);
+		$clock = Zotero_DB::valueQuery('SELECT clientLastDemand FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
 		$notify();
+		$row = Zotero_DB::rowQuery('SELECT clientLastDemand,generationPriority FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
+		$this->assertSame($clock, $row['clientLastDemand']);
+		$this->assertEquals(2, $row['generationPriority']);
 		$hint = json_decode($this->mock->getLastCommand()['MessageBody'],true);
+		$this->assertSame(TEST_GENERATION_QUEUES[2], $this->mock->getLastCommand()['QueueUrl']);
 		$this->assertSame(['libraryID'=>$lib,'modelVersion'=>1,'sinceVersion'=>0,'upperVersion'=>1,'itemKeys'=>['ABCD2345']],$hint);
 		$this->assertCount(1,$this->mock);
 		$targeted = (object)['sinceVersion'=>$hint['sinceVersion'],'upperVersion'=>$hint['upperVersion'],
@@ -319,10 +326,11 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$page = Zotero_ItemEmbeddings::getItemsToProcess($lib,1,$targeted);
 		$this->assertSame(['ABCD2345'],array_column($page['items'],'itemKey'));
 		$this->assertFalse($page['canConfirm']);
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=1 WHERE libraryID=? AND modelVersion=2',$lib,$shard);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=1,generationPriority=1 WHERE libraryID=? AND modelVersion=2',$lib,$shard);
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=? AND modelVersion=1',$lib,$shard);
 		$notify();
 		$this->assertSame(2,json_decode($this->mock->getLastCommand()['MessageBody'])->modelVersion);
+		$this->assertSame(TEST_GENERATION_QUEUES[1], $this->mock->getLastCommand()['QueueUrl']);
 		$this->assertCount(0,$this->mock);
 	}
 
@@ -369,16 +377,16 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			$this->fail('Attachment publication replacement is not supported');
 		}
 		catch (HTTPException $e) { $this->assertSame(400,$e->getCode()); }
-		$queue = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL;
+		$queue = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS;
 		try {
-			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = '';
+			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = [];
 			Zotero_ItemEmbeddings::validateModelConfig();
 			$this->assertFalse(Zotero_DB::transactionInProgress());
 			$this->assertSame(0,$this->head());
 			$this->assertSame($ready,Zotero_AttachmentEmbeddings::lookup($this->context()));
 			$this->assertIsInt($this->adopt());
 		}
-		finally { Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = $queue; }
+		finally { Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = $queue; }
 		$item = Zotero_Items::get($this->libraries[0], $this->items[0]);
 		// Leftover attachment data must not authorize a late result after a type change.
 		Zotero_DB::query('UPDATE items SET itemTypeID=2 WHERE itemID=?',$item->id,$this->shard);

@@ -24,8 +24,8 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		require 'include/config.inc.php';
 		$testLibraryID = Zotero_Users::getLibraryIDFromUserID($config['userID']);
 		$this->shardID = Zotero_Shards::getByLibraryID($testLibraryID);
-		$this->originalQueue = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL;
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/processing.fifo';
+		$this->originalQueue = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS;
+		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
 		$this->originalModels = Z_CONFIG::$EMBEDDING_MODELS;
 		Z_CONFIG::$EMBEDDING_MODELS = [1 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3], 2 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3]];
 		$this->libraryID = Zotero_Libraries::add('user', $this->shardID);
@@ -38,11 +38,11 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		Zotero_DB::query('INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version,dateAdded,dateModified,serverDateModified) '
 			. "VALUES (?,?,2,'ABCD2345',10,NOW(),NOW(),NOW())", [$this->itemID, $this->libraryID], $this->shardID);
 		$this->seedFields();
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,1,NOW())',$this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,1,NOW(),2)',$this->libraryID, $this->shardID);
 	}
 
 	public function tearDown(): void {
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = $this->originalQueue;
+		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = $this->originalQueue;
 		Z_CONFIG::$EMBEDDING_MODELS = $this->originalModels;
 		Zotero_DB::rollback(true);
 		if ($this->itemID) {
@@ -79,12 +79,11 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 	}
 
 	private function requestModel($libraryID) {
-		$aws=Z_Core::$AWS; $url=Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL;
+		$aws=Z_Core::$AWS;
 		$mock=new \Aws\MockHandler(); $mock->append(new \Aws\Result(['MessageId'=>'activation']));
 		setTestAWSSDK(new \Aws\Sdk(['region'=>'us-east-1','version'=>'latest','credentials'=>['key'=>'test','secret'=>'test'],'handler'=>$mock]));
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL='https://sqs.us-east-1.amazonaws.com/123456789012/processing.fifo';
 		try { Zotero_LibraryEmbeddingModels::request($libraryID,1); }
-		finally { setTestAWSSDK($aws); Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL=$url; }
+		finally { setTestAWSSDK($aws); }
 	}
 
 	public function testEmbeddingsNotificationUsesLibraryTopic() {
@@ -502,9 +501,17 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertTrue($reply['confirmed']);
 		$this->assertSame(['NNTE2345'],array_column($reply['next']['items'],'itemKey'));
 		$this->assertSame(1,$this->changes()['embeddingsVersion']);
+		$priority = fn() => (int)Zotero_LibraryEmbeddingModels::rows($this->libraryID,$this->shardID)[1]['generationPriority'];
+		$this->assertSame(2, $priority());
+		Zotero_DB::query('UPDATE shardLibraries SET version=11 WHERE libraryID=?', $this->libraryID, $this->shardID);
 		$last = ['items'=>[$note],'coverage'=>['final'=>true,'itemIDs'=>[(string)$noteID]] + $proof];
 		$this->assertSame(['confirmed'=>true],$controller->exchange(['import'=>$last,'endOfTurn'=>true]));
 		$this->assertEquals(10,Zotero_LibraryEmbeddingModels::rows($this->libraryID,$this->shardID)[1]['coveredLibraryVersion']);
+		$this->assertSame(1, $priority());
+		// A replay cannot promote an already covered model a second time.
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=2 WHERE libraryID=?',$this->libraryID,$this->shardID);
+		$controller->exchange(['import'=>$last,'endOfTurn'=>true]);
+		$this->assertSame(2, $priority());
 	}
 
 	public function testClearingLibraryDataPreservesDemandAndPublicationHead() {
@@ -555,7 +562,9 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			$this->assertNotEmpty($clock);
 			$this->assertNull($this->changes()['coveredLibraryVersion']);
 			Zotero_LibraryEmbeddingModels::request($lib,1);
-			Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=10 WHERE libraryID=?',$lib,$shard);
+			$proof = (object)['sinceVersion'=>0,'upperVersion'=>10,'itemIDs'=>[(string)$this->itemID],'final'=>true];
+			Zotero_ItemEmbeddings::importItems($lib,1,[$this->candidate()],$proof,$confirmed);
+			$this->assertTrue($confirmed);
 			$this->assertSame(10,$this->changes()['coveredLibraryVersion']);
 			Zotero_LibraryEmbeddingModels::request($lib,1);
 			Zotero_DB::query('UPDATE shardLibraries SET version=11 WHERE libraryID=?',$lib,$shard);
@@ -563,10 +572,38 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			Zotero_LibraryEmbeddingModels::request($lib,1);
 			$this->assertSame($clock,Zotero_DB::valueQuery('SELECT clientLastDemand FROM libraryEmbeddingModels WHERE libraryID=?',$lib,$shard));
 			$bodies = array_map(fn($c) => json_decode($c['MessageBody'],true),$sent);
+			$this->assertSame([TEST_GENERATION_QUEUES[2],TEST_GENERATION_QUEUES[2],TEST_GENERATION_QUEUES[1]],array_column($sent,'QueueUrl'));
 			$this->assertSame([0,0,10],array_column($bodies,'sinceVersion'));
 			$this->assertSame([10,10,11],array_column($bodies,'upperVersion'));
 			$this->assertSame($sent[0]['MessageDeduplicationId'],$sent[1]['MessageDeduplicationId']);
 			$this->assertNotSame($sent[1]['MessageDeduplicationId'],$sent[2]['MessageDeduplicationId']);
+		}
+		finally { setTestAWSSDK($aws); }
+	}
+
+	public function testUnfinishedUpgradeGetsBackfillWhenTheFirstModelExpires() {
+		$library = $this->libraryID;
+		$shard = $this->shardID;
+		$aws = Z_Core::$AWS;
+		$mock = new \Aws\MockHandler();
+		setTestAWSSDK(new \Aws\Sdk(['region'=>'us-east-1','version'=>'latest','credentials'=>['key'=>'test','secret'=>'test'],'handler'=>$mock]));
+		$request = function ($model, $priority) use ($library,$mock) {
+			$mock->append(new \Aws\Result(['MessageId'=>'queued']));
+			Zotero_LibraryEmbeddingModels::request($library,$model);
+			$this->assertSame(TEST_GENERATION_QUEUES[$priority], $mock->getLastCommand()['QueueUrl']);
+		};
+		try {
+			$request(1,2);
+			$request(2,3);
+			$request(2,3);
+			Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=? AND modelVersion=1',$library,$shard);
+			$request(2,2);
+			$request(1,3);
+			$proof = (object)['sinceVersion'=>0,'upperVersion'=>0,'itemIDs'=>[],'final'=>true];
+			Zotero_ItemEmbeddings::importItems($library,1,[],$proof,$confirmed);
+			$this->assertTrue($confirmed);
+			$request(1,1);
+			$request(2,2);
 		}
 		finally { setTestAWSSDK($aws); }
 	}
@@ -633,12 +670,11 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 	}
 
 	public function testSourceHintsOnlyRequestDefinedModels() {
-		$aws = Z_Core::$AWS; $url = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL;
+		$aws = Z_Core::$AWS;
 		$mock = new \Aws\MockHandler(); $mock->append(new \Aws\Result(['MessageId'=>'source-hint'])); $mock->append(new \Aws\Result(['MessageId'=>'second-model'])); $mock->append(new \Aws\Result(['MessageId'=>'remaining-model'])); $sent = [];
 		setTestAWSSDK(new \Aws\Sdk(['region'=>'us-east-1','version'=>'latest','credentials'=>['key'=>'test','secret'=>'test'],
 			'handler'=>function ($command,$request) use ($mock,&$sent) { $sent[]=json_decode($command['MessageBody'],true); return $mock($command,$request); }]));
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/processing.fifo';
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,2,NOW())',$this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,2,NOW(),3)',$this->libraryID, $this->shardID);
 		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,99,NOW())',$this->libraryID, $this->shardID);
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexSelected=1,indexCacheID=REPEAT(?,32),indexLastDemand=NOW() WHERE libraryID=? AND modelVersion=1', ['a',$this->libraryID], $this->shardID);
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexCacheID=REPEAT(?,32) WHERE libraryID=? AND modelVersion IN (2,99)', ['b',$this->libraryID], $this->shardID);
@@ -651,7 +687,7 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			Zotero_LibraryEmbeddingModels::sourceChanged($this->libraryID,10,11);
 			$this->assertSame([1,2,1],array_column($sent,'modelVersion'));
 		}
-		finally { setTestAWSSDK($aws); Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL=$url; }
+		finally { setTestAWSSDK($aws); }
 	}
 
 	public function testLeaseExpiryAndGraceIgnoreSourceActivity() {
@@ -692,9 +728,24 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertFalse(Zotero_DB::valueQuery('SELECT clientLastDemand FROM libraryEmbeddingModels WHERE libraryID=?',$this->libraryID, $this->shardID));
 	}
 
+	public function testRenewalAfterPartialPurgeStartsAFreshBackfill() {
+		$library = $this->libraryID;
+		$shard = $this->shardID;
+		$proof = (object)['sinceVersion'=>0,'upperVersion'=>10,'final'=>true,'itemIDs'=>[(string)$this->itemID]];
+		Zotero_ItemEmbeddings::importItems($library,1,[$this->candidate()],$proof,$confirmed);
+		$this->assertTrue($confirmed);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=?',$library,$shard);
+		Zotero_LibraryEmbeddingModels::purge($shard,[$library-1,0],1);
+		$row = Zotero_LibraryEmbeddingModels::rows($library,$shard)[1];
+		$this->assertNull($row['coveredLibraryVersion']);
+		$this->assertNull($row['generationPriority']);
+		$this->requestModel($library);
+		$this->assertEquals(2, Zotero_LibraryEmbeddingModels::rows($library,$shard)[1]['generationPriority']);
+	}
+
 	public function testExpiredModelPurgesIndependentlyAndRenewalProtectsResults() {
 		Zotero_ItemEmbeddings::importItems($this->libraryID,1,[$this->candidate()]);
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,2,NOW())',$this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,2,NOW(),3)',$this->libraryID, $this->shardID);
 		$second=$this->candidate(); $second->vector=[1,0,0];
 		Zotero_ItemEmbeddings::importItems($this->libraryID,2,[$second]);
 		$old=time()-Z_CONFIG::$EMBEDDING_SQL_RETENTION_SECONDS-10;
@@ -781,7 +832,7 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 
 	// Field edits invalidate every model, including fields only used by full-text search.
 	public function testOrdinaryItemDataAndFieldInvalidation() {
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,2,NOW())', $this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,2,NOW(),3)', $this->libraryID, $this->shardID);
 		$this->edit('shortTitle', 'Short title');
 		$data = $this->work($this->libraryID, 2)['items'][0]['data'];
 		$this->assertSame('Short title',$data['shortTitle']);
@@ -803,7 +854,7 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 
 	// Collection/tag version bumps preserve results, whether the source transaction commits or rolls back.
 	public function testBulkVersionChangesPreserveAllModels() {
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,2,NOW())', $this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,2,NOW(),3)', $this->libraryID, $this->shardID);
 		foreach ([1,2] as $model) Zotero_ItemEmbeddings::importItems($this->libraryID, $model, [$this->candidate()]);
 		$item = Zotero_Items::get($this->libraryID, $this->itemID);
 		foreach ([false,true] as $commit) {
@@ -822,7 +873,7 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 	}
 
 	public function testOrganizationAndTimestampEditsPreserveAllModels() {
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,2,NOW())', $this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,2,NOW(),3)', $this->libraryID, $this->shardID);
 		foreach ([1,2] as $model) Zotero_ItemEmbeddings::importItems($this->libraryID,$model,[$this->candidate()]);
 		$collection = new Zotero_Collection;
 		$collection->libraryID = $this->libraryID;
@@ -848,7 +899,7 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 	}
 
 	public function testCreatorEditsInvalidateAllModelsWithoutActiveDemand() {
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand) VALUES (?,2,NOW())', $this->libraryID, $this->shardID);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) VALUES (?,2,NOW(),3)', $this->libraryID, $this->shardID);
 		foreach ([1,2] as $model) Zotero_ItemEmbeddings::importItems($this->libraryID,$model,[$this->candidate()]);
 		Zotero_DB::query('DELETE FROM libraryEmbeddingModels WHERE libraryID=?',$this->libraryID, $this->shardID);
 		Zotero_DB::beginTransaction();
