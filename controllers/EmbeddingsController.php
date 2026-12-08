@@ -134,18 +134,18 @@ class EmbeddingsController extends ApiController {
 		header_remove('Last-Modified-Version');
 		header('Cache-Control: no-store');
 		Zotero_ItemEmbeddings::validateModelConfig();
-		// Advertise in preference order before validating a possibly retired model. Desktop picks
-		// the first query encoder tested for its release. Document formatting can evolve independently.
-		// Hidden models remain requestable. A retired model can still search its installed vectors offline.
-		$advertised = array_filter(Z_CONFIG::$EMBEDDING_MODELS, fn($model) => $model['advertised'] ?? true);
-		header('Zotero-Embedding-Models: ' . implode(', ',array_keys($advertised)));
-		$result = Zotero_ItemEmbeddings::getChanges((int) $this->objectLibraryID, $_GET,
+		// A desktop requesting a retired model still needs discovery headers on its 400 response.
+		$libraryID = (int)$this->objectLibraryID;
+		$rows = Zotero_LibraryEmbeddingModels::rows($libraryID, Zotero_Shards::getByLibraryID($libraryID));
+		$advertised = Zotero_LibraryEmbeddingModels::advertisedVersions($rows);
+		header('Zotero-Embedding-Models: ' . implode(', ', $advertised));
+		$result = Zotero_ItemEmbeddings::getChanges($libraryID, $_GET,
 			$this->permissions->canAccess($this->objectLibraryID, 'notes'));
 		Zotero_DB::commitReadSnapshot();
 		if (!isset($_GET['untilEmbeddingsVersion'])) {
 			// The version headers describe this snapshot. Generation can target a newer primary head.
 			// A queue failure still permits delivery of this page.
-			Zotero_LibraryEmbeddingModels::request((int)$this->objectLibraryID,$result['modelVersion']);
+			Zotero_LibraryEmbeddingModels::request($libraryID,$result['modelVersion']);
 			// Omitted coverage is unknown. Zero is valid. Other models can advance the head even on an empty feed.
 			// Once the new model covers synced metadata, desktop pins the feed head so later edits cannot delay cutover.
 			// The old model serves until the required results are installed and the new query encoder is ready.
