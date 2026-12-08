@@ -501,9 +501,9 @@ class TTSController extends ApiController {
 		$json = [
 			'standardCreditsRemaining' => $standardUsage['monthlyRemaining'],
 			'premiumCreditsRemaining' => $premiumUsage['monthlyRemaining'],
-			// Plan the TTS limits are based on: free, personal, lab, or institutional.
-			// Users covered by an institution are reported as institutional/lab even if
-			// they also have a personal subscription.
+			// Plan type: free, personal, lab, or institutional. Users covered by an
+			// institution are reported as institutional/lab even if they also have a
+			// personal subscription, though their limits are the higher of the two.
 			'plan' => $premiumUsage['subType'],
 		];
 		if ($this->shouldResumePremium($this->userID)) {
@@ -710,6 +710,14 @@ class TTSController extends ApiController {
 	}
 
 
+	/**
+	 * Get the user's monthly credit limits and the subscription type to report in usage stats
+	 *
+	 * A user with both institutional or lab access and a personal plan gets the higher of the
+	 * two limits for each tier but is still reported as institutional or lab.
+	 *
+	 * @return array{standard:int, premium:int, subType:string, institutionID:?int}
+	 */
 	private function getTTSCreditLimits(int $userID): array {
 		static $cache = [];
 		if (isset($cache[$userID])) {
@@ -726,25 +734,58 @@ class TTSController extends ApiController {
 
 		$institution = $hasInstitutional ? self::getInstitution($userID) : null;
 
+		$candidates = [];
 		if ($hasInstitutional) {
-			$limitType = 'institutional';
+			$candidates[] = [
+				'standard' => $limits['standard']['institutional'],
+				'premium' => $limits['premium']['institutional'],
+			];
 			// Lab plans use the institutional limits but are counted separately
 			// in usage stats
 			$subType = $institution && $institution['lab'] ? 'lab' : 'institutional';
 		}
-		else if ($hasPersonal) {
-			$limitType = $subType = 'personal';
+		if ($hasPersonal) {
+			$candidates[] = [
+				'standard' => $limits['standard']['personal'],
+				'premium' => self::getPersonalPremiumCreditLimit((int) $personalQuota['quota']),
+			];
+			if (!$hasInstitutional) {
+				$subType = 'personal';
+			}
 		}
-		else {
-			$limitType = $subType = 'free';
+		if (!$candidates) {
+			$candidates[] = [
+				'standard' => $limits['standard']['free'],
+				'premium' => $limits['premium']['free'],
+			];
+			$subType = 'free';
 		}
 
 		return $cache[$userID] = [
-			'standard' => $limits['standard'][$limitType],
-			'premium' => $limits['premium'][$limitType],
+			'standard' => max(array_column($candidates, 'standard')),
+			'premium' => max(array_column($candidates, 'premium')),
 			'subType' => $subType,
 			'institutionID' => $institution['institutionID'] ?? null,
 		];
+	}
+	
+	
+	/**
+	 * Get the monthly Premium credits for a personal plan with the given storage quota (in MB)
+	 *
+	 * Uses the $TTS_PREMIUM_CREDITS_BY_QUOTA entry with the largest quota at or below the
+	 * plan's, or the default personal limit if there isn't one.
+	 */
+	private static function getPersonalPremiumCreditLimit(int $quota): int {
+		$limit = Z_CONFIG::$TTS_CREDIT_LIMITS['premium']['personal'];
+		$bestQuota = null;
+		foreach (Z_CONFIG::$TTS_PREMIUM_CREDITS_BY_QUOTA as $minQuota => $credits) {
+			if ($quota >= $minQuota && ($bestQuota === null || $minQuota > $bestQuota)) {
+				$bestQuota = $minQuota;
+				$limit = $credits;
+			}
+		}
+		return $limit;
 	}
 
 

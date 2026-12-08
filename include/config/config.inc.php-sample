@@ -75,6 +75,13 @@ class Z_CONFIG {
 		'standard' => ['free' => 240, 'personal' => 999999, 'institutional' => 999999],
 		'premium' => ['free' => 300, 'personal' => 12000, 'institutional' => 12000],
 	];
+	// Monthly Premium credits for personal plans, by storage quota in MB. A plan gets the entry
+	// with the largest quota at or below its own, or TTS_CREDIT_LIMITS['premium']['personal']
+	// if there isn't one.
+	public static $TTS_PREMIUM_CREDITS_BY_QUOTA = [
+		6000 => 24000,
+		1000000 => 48000,
+	];
 	public static $TTS_DAILY_LIMIT_MINUTES = 720; // 12 hours -- safety valve for runaway tabs
 
 	public static $STATSD_ENABLED = false;

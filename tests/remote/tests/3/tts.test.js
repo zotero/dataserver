@@ -161,6 +161,101 @@ describe('TTS', function () {
 		});
 	});
 	
+	describe('/credits -- plan limits', function () {
+		const UNLIMITED = 1000000;
+		
+		async function setPersonalPlan(userID, quota) {
+			let expiration = quota ? Math.floor(Date.now() / 1000) + 86400 * 365 : 0;
+			let response = await API.post(
+				`users/${userID}/storageadmin`,
+				`quota=${quota}&expiration=${expiration}`,
+				['Content-Type: application/x-www-form-urlencoded'],
+				{
+					username: config.get('rootUsername'),
+					password: config.get('rootPassword')
+				}
+			);
+			assert200(response);
+		}
+		
+		async function getCredits(apiKey) {
+			API.useAPIKey(apiKey);
+			let response = await API.get('tts/credits');
+			assert200(response);
+			return JSON.parse(response.getBody());
+		}
+		
+		// Get the remaining Premium credits and reported plan for each personal plan quota
+		async function getCreditsByPlan(userID, apiKey, quotas) {
+			let results = {};
+			for (let quota of quotas) {
+				await setPersonalPlan(userID, quota);
+				let json = await getCredits(apiKey);
+				results[quota] = {
+					premium: json.premiumCreditsRemaining,
+					plan: json.plan,
+				};
+			}
+			return results;
+		}
+		
+		after(async function () {
+			await setPersonalPlan(config.get('userID'), 0);
+			if (config.has('ttsInstitutionalUserID') && config.get('ttsInstitutionalUserID')) {
+				await setPersonalPlan(config.get('ttsInstitutionalUserID'), 0);
+			}
+		});
+		
+		it('should give personal plans Premium credits by storage quota', async function () {
+			let credits = await getCreditsByPlan(
+				config.get('userID'),
+				config.get('apiKey'),
+				[2000, 6000, 10000, UNLIMITED, 1500000]
+			);
+			for (let quota in credits) {
+				assert.equal(credits[quota].plan, 'personal', `plan for ${quota} MB`);
+			}
+			// 2 GB: 12000, 6 GB: 24000, unlimited: 48000
+			assert.equal(credits[6000].premium - credits[2000].premium, 24000 - 12000);
+			assert.equal(credits[UNLIMITED].premium - credits[2000].premium, 48000 - 12000);
+			// Legacy quotas get the largest tier at or below them
+			assert.equal(credits[10000].premium, credits[6000].premium);
+			assert.equal(credits[1500000].premium, credits[UNLIMITED].premium);
+		});
+		
+		it('should keep the default personal Premium credits for a 2 GB plan', async function () {
+			let credits = await getCreditsByPlan(
+				config.get('userID'),
+				config.get('apiKey'),
+				[0, 2000, 1000]
+			);
+			assert.equal(credits[0].plan, 'free');
+			assert.equal(credits[2000].plan, 'personal');
+			// A quota below every configured tier gets the default personal limit too
+			assert.equal(credits[1000].premium, credits[2000].premium);
+			assert.isAbove(credits[2000].premium, credits[0].premium);
+		});
+		
+		// Needs a user covered by an institutional or lab storage plan on the test
+		// server, set as ttsInstitutionalUserID and ttsInstitutionalAPIKey in the config
+		it('should give institutional users the higher personal Premium credits', async function () {
+			let userID = config.has('ttsInstitutionalUserID') && config.get('ttsInstitutionalUserID');
+			let apiKey = config.has('ttsInstitutionalAPIKey') && config.get('ttsInstitutionalAPIKey');
+			if (!userID || !apiKey) {
+				this.skip();
+			}
+			let credits = await getCreditsByPlan(userID, apiKey, [0, 2000, 6000, UNLIMITED]);
+			for (let quota in credits) {
+				assert.oneOf(credits[quota].plan, ['institutional', 'lab'], `plan for ${quota} MB`);
+			}
+			// The institutional limit is at most the 2 GB plan's, so each larger plan adds the
+			// difference between the personal limits
+			assert.isAtLeast(credits[2000].premium, credits[0].premium);
+			assert.equal(credits[6000].premium - credits[2000].premium, 24000 - 12000);
+			assert.equal(credits[UNLIMITED].premium - credits[2000].premium, 48000 - 12000);
+		});
+	});
+	
 	describe('/speak -- basics', function () {
 		it('should synthesize and return 302 with Location header', async function () {
 			let voice = voices['en-US'][0];
