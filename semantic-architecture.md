@@ -189,9 +189,9 @@ Assuming the new model offers only an incremental improvement and the old model 
 
 On first use, desktop picks the first supported model in `Zotero-Embedding-Models`, which lists covered models first and orders each group newest first. Online search tries advertised models with confirmed coverage first, then active backfills for the library, then the remaining models. Within each group it picks the newest model its workers can serve.
 
-A library’s next online search starts its upgrade. The old model continues serving searches and generating embeddings for new items. Once the new index catches up, Dataserver switches the library and queues its old Elasticsearch cache for removal.
+When Zotero triggers an upgrade for a library, its next online search starts preparing the new model. The old model continues serving searches and generating embeddings for new items. Once the new index catches up, Dataserver switches the library and queues its old Elasticsearch cache for removal.
 
-A user can start the desktop model upgrade, or we can trigger it remotely. Desktop requests embeddings for both models and keeps searching with the old one. Each library switches once the new model catches up there and is ready for offline search. Desktop then clears that library’s old embeddings.
+A user can start a library’s upgrade as soon as `Zotero-Embedding-Models` lists a newer model their desktop supports. During sync, `Zotero-Embedding-Upgrade-To` triggers a remote upgrade if it names a newer model the device supports. Desktop requests embeddings for both models and keeps searching with the old one. Each library switches once the new model catches up there and is ready for offline search. Desktop then clears that library’s old embeddings.
 
 ## Undecided
 
@@ -199,4 +199,4 @@ A user can start the desktop model upgrade, or we can trigger it remotely. Deskt
 - Should Dataserver wait briefly for SDT extraction or return `202` and ask the client to retry?
 - What precision should we use for SQL storage and for desktop sync (float16 or float32)?
 - Beyond collection filtering, what do Web Library, mobile, and MCP need from the online search API?
-- When exactly should Zotero tell desktop to start a model upgrade?
+- When should Zotero trigger a model upgrade for a library?

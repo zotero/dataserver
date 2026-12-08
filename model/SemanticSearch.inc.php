@@ -119,12 +119,11 @@ class Zotero_SemanticSearch {
 		}
 	}
 
-	// First use prefers advertised models that already have coverage in this library.
+	// Discovery chooses the first model. Once a cache is serving, only a library upgrade offer starts its replacement.
 	public static function recordSearch($libraryID) {
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
-		$default = Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION;
-		if (!is_int($default) || !isset(Z_CONFIG::$EMBEDDING_MODELS[$default])) $default = null;
 		do {
+			$offer = Zotero_LibraryEmbeddingModels::upgradeTarget($libraryID);
 			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID, $shard);
 			$current = Zotero_LibraryEmbeddingModels::selected($rows);
 			$candidates = [];
@@ -132,7 +131,7 @@ class Zotero_SemanticSearch {
 			if ($current) {
 				$model = (int)$current['modelVersion'];
 				$preparing = array_filter($rows, fn($r) => !$r['indexSelected'] && $r['indexCacheID'] !== null);
-				$expected = $default > $model ? [$default] : [];
+				$expected = $offer > $model ? [$offer] : [];
 				if (isset(Z_CONFIG::$EMBEDDING_MODELS[$model]) && array_keys($preparing) === $expected
 						&& (int)$current['searchDemand'] > time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS
 						&& (int)$current['generationPriority'] === Zotero_LibraryEmbeddingModels::generationPriority($rows, $model)) {
@@ -149,12 +148,12 @@ class Zotero_SemanticSearch {
 					}
 				}
 			}
-			$selection = self::activateSearch($libraryID, $shard, $default, $candidates, $readyModel);
+			$selection = self::activateSearch($libraryID, $shard, $offer, $candidates, $readyModel);
 		} while ($selection === null);
 		return $selection;
 	}
 
-	private static function activateSearch($libraryID, $shard, $default, $candidates, $readyModel) {
+	private static function activateSearch($libraryID, $shard, $offer, $candidates, $readyModel) {
 		Zotero_DB::query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED', false, $shard);
 		Zotero_DB::beginTransaction();
 		try {
@@ -171,7 +170,7 @@ class Zotero_SemanticSearch {
 			$cache = $current['indexCacheID'] ?? bin2hex(random_bytes(16));
 			$cold = !$current || !Zotero_LibraryEmbeddingModels::searchActive($rows,$current);
 			$renew = (int)($current['searchDemand'] ?? 0) <= time()-Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS;
-			$upgrade = $default > $model ? $default : null;
+			$upgrade = $offer > $model ? $offer : null;
 			$retired = [];
 			foreach ($rows as $version => $row) {
 				if ($row['indexCacheID'] === null || $version === $model || $version === $upgrade) continue;
@@ -292,10 +291,10 @@ class Zotero_SemanticSearch {
 	}
 
 	private static function maybePromote($libraryID,$model,$cache) {
-		if ($model !== Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION) return;
+		if ($model !== Zotero_LibraryEmbeddingModels::upgradeTarget($libraryID)) return;
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
 		// Query readiness is checked ahead of the library transaction. Serving hosts must share model definitions.
-		if (!self::queryModelReady($model)) return;
+		if (!self::queryModelReady($model) || $model !== Zotero_LibraryEmbeddingModels::upgradeTarget($libraryID)) return;
 		Zotero_DB::beginTransaction();
 		try {
 			Zotero_LibraryEmbeddingModels::lockLibrary($libraryID, $shard);

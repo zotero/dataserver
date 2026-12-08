@@ -139,6 +139,8 @@ class EmbeddingsController extends ApiController {
 		$rows = Zotero_LibraryEmbeddingModels::rows($libraryID, Zotero_Shards::getByLibraryID($libraryID));
 		$advertised = Zotero_LibraryEmbeddingModels::advertisedVersions($rows);
 		header('Zotero-Embedding-Models: ' . implode(', ', $advertised));
+		$offer = Zotero_LibraryEmbeddingModels::upgradeTarget($libraryID);
+		if ($offer !== null) header('Zotero-Embedding-Upgrade-To: ' . $offer);
 		$result = Zotero_ItemEmbeddings::getChanges($libraryID, $_GET,
 			$this->permissions->canAccess($this->objectLibraryID, 'notes'));
 		Zotero_DB::commitReadSnapshot();
