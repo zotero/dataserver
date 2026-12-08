@@ -85,8 +85,6 @@ class Z_CONFIG {
 	// When shortening this interval, retain the old upload cutoff until pending generation passes finish.
 	public static $EMBEDDING_LEASE_REFRESH_SECONDS = 3600;
 	public static $EMBEDDING_SQL_RETENTION_SECONDS = 15552000;
-	// Online search can prepare this model as an upgrade. Null keeps existing selections.
-	public static $SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 1;
 	public static $SEMANTIC_SEARCH_REQUEST_INTERVAL = 60;
 	// After warmth expires, stop following edits. Keep the ES cache until retention expires so a
 	// returning search can serve retained hits while the index catches up.

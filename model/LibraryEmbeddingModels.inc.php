@@ -16,6 +16,16 @@ class Zotero_LibraryEmbeddingModels {
 	public const BACKFILL = 2;
 	public const UPGRADE = 3;
 
+	// Rollout can supply one target per library. Until then both sync and search receive no offer.
+	public static ?Closure $upgradeOfferForLibrary = null;
+
+	public static function upgradeTarget($libraryID) {
+		if (self::$upgradeOfferForLibrary === null) return null;
+		$version = (self::$upgradeOfferForLibrary)($libraryID);
+		if (!is_int($version) || !isset(Z_CONFIG::$EMBEDDING_MODELS[$version])) return null;
+		return (Z_CONFIG::$EMBEDDING_MODELS[$version]['advertised'] ?? true) ? $version : null;
+	}
+
 	public static function advertisedVersions($rows, bool $preferBackfill = false) {
 		$versions = array_keys(array_filter(Z_CONFIG::$EMBEDDING_MODELS, fn($model) => $model['advertised'] ?? true));
 		// Zero is confirmed coverage. Later edits do not erase the benefit of a completed first scan.

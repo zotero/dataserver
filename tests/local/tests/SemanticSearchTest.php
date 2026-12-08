@@ -17,19 +17,20 @@ class ReadySemanticSearch extends Zotero_SemanticSearch {
 }
 
 class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
-	private $aws, $libraryID, $userID, $shard, $items = [], $storageFiles = [], $original = [], $originalModels;
+	private $aws, $libraryID, $userID, $shard, $items = [], $storageFiles = [], $original = [], $originalModels, $originalOffer;
 	public function setUp(): void {
 		require 'include/config.inc.php';
 		$this->aws = Z_Core::$AWS;
 		setTestAWSSDK($this->mockQueue(function () {}));
 		$this->shard = Zotero_Shards::getByLibraryID(Zotero_Users::getLibraryIDFromUserID($config['userID']));
-		foreach (['SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION','SEMANTIC_SEARCH_RETENTION_SECONDS','SEMANTIC_PROCESSOR_QUEUE_URLS','SEMANTIC_SEARCH_QUEUE_URL'] as $name) $this->original[$name] = Z_CONFIG::$$name;
+		foreach (['SEMANTIC_SEARCH_RETENTION_SECONDS','SEMANTIC_PROCESSOR_QUEUE_URLS','SEMANTIC_SEARCH_QUEUE_URL'] as $name) $this->original[$name] = Z_CONFIG::$$name;
 		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
 		Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL = '';
+		$this->originalOffer = Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary;
+		Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary = null;
 		$this->originalModels = Z_CONFIG::$EMBEDDING_MODELS;
 		Z_CONFIG::$EMBEDDING_MODELS = [1 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3], 2 => ['modelId' => 'test/fixture', 'revision' => str_repeat('0',40), 'dimensions' => 3]];
 
-		Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = null;
 		Z_CONFIG::$EMBEDDING_MODELS[2]['advertised'] = false;
 		$this->libraryID = Zotero_Libraries::add('user', $this->shard); $this->userID = 1000000000 + $this->libraryID;
 		Zotero_DB::query('INSERT INTO users (userID,libraryID,username) VALUES (?,?,?)', [$this->userID, $this->libraryID, 'search-test-' . $this->libraryID]);
@@ -49,6 +50,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		Zotero_DB::rollback(true);
 		Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL='';
 		Zotero_SemanticSearch::flushRefreshes();
+		Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary = $this->originalOffer;
 		setTestAWSSDK($this->aws);
 		foreach ($this->original as $name => $value) Z_CONFIG::$$name = $value;
 		Z_CONFIG::$EMBEDDING_MODELS = $this->originalModels;
@@ -60,6 +62,10 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		foreach ($this->storageFiles as $id) Zotero_DB::query('DELETE FROM storageFiles WHERE storageFileID=?', $id);
 	}
 	private function page($options=[]) { return Zotero_SemanticSearch::indexing($this->libraryID,(object)array_merge(['modelVersion'=>1,'limit'=>1,'maxResponseBytes'=>4194304],$options)); }
+	private function offer($version) {
+		Z_CONFIG::$EMBEDDING_MODELS[$version]['advertised'] = true;
+		Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary = fn($libraryID) => $libraryID === $this->libraryID ? $version : null;
+	}
 	private function enroll() {
 		return ReadySemanticSearch::recordSearch($this->libraryID)['modelVersion'];
 	}
@@ -277,7 +283,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 			Zotero_ItemEmbeddings::importItems($library,2,[(object)['itemKey'=>'ABCD2345','itemVersion'=>10,'inputHash'=>hash('sha256',''),'vector'=>null],
 				(object)['itemKey'=>'WXYZ2345','itemVersion'=>10,'inputHash'=>hash('sha256',''),'vector'=>null]]);
 			$this->assertTrue($this->finishPass(2));
-			Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 2;
+			$this->offer(2);
 			Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/indexing.fifo';
 			ReadySemanticSearch::search($library,'solar',5,[]);
 			$rows = Zotero_LibraryEmbeddingModels::rows($library,$shard);
@@ -444,7 +450,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame(['status'=>'stop'],$this->page(['acknowledgement'=>$last['acknowledgement']]));
 		$this->assertSame(2,(int)Zotero_DB::valueQuery('SELECT indexEmbeddingsVersion FROM libraryEmbeddingModels WHERE indexSelected=1 AND libraryID=?',$this->libraryID, $this->shard));
 	}
-	public function testFirstUseAndDiscoveryPreferCoverage() {
+	public function testFirstUseAndDiscoveryPreferCoverageWhileAnExistingSelectionNeedsAnOffer() {
 		$library = $this->libraryID;
 		$model = Z_CONFIG::$EMBEDDING_MODELS[1];
 		Z_CONFIG::$EMBEDDING_MODELS = [2=>$model, 11=>$model, 1=>$model, 12=>['advertised'=>false] + $model];
@@ -466,13 +472,23 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame([14, 1, 11, 2], Zotero_LibraryEmbeddingModels::advertisedVersions($rows()));
 		$this->assertSame(11, $this->enroll());
 		$this->assertNull($rows()[14]['indexCacheID']);
+		$this->offer(14);
+		$this->assertNull(Zotero_LibraryEmbeddingModels::upgradeTarget($library + 1));
+		$this->assertSame(14, Zotero_LibraryEmbeddingModels::upgradeTarget($library));
+		$this->assertSame(11, $this->enroll());
+		$this->assertNotNull($rows()[14]['indexCacheID']);
+		Z_CONFIG::$EMBEDDING_MODELS[14]['advertised'] = false;
+		$this->assertNull(Zotero_LibraryEmbeddingModels::upgradeTarget($library));
+		$this->assertSame(11, $this->enroll());
+		$this->assertNull($rows()[14]['indexCacheID']);
 	}
 
-	public function testFirstSearchIndexesTheNewestReadyCoveredModel() {
+	public function testFirstSearchIndexesTheNewestReadyCoveredModelAndQueuesTheUpgrade() {
 		$library = $this->libraryID;
 		$shard = $this->shard;
 		Z_CONFIG::$EMBEDDING_MODELS[3] = Z_CONFIG::$EMBEDDING_MODELS[4] = Z_CONFIG::$EMBEDDING_MODELS[1];
 		Z_CONFIG::$EMBEDDING_MODELS[2]['advertised'] = true;
+		$this->offer(4);
 		Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/indexing.fifo';
 		Zotero_LibraryEmbeddingModels::request($library,1);
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=1,coveredLibraryVersion=10 WHERE libraryID=? AND modelVersion=2',$library,$shard);
@@ -495,7 +511,8 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$rows = Zotero_LibraryEmbeddingModels::rows($library,$shard);
 		$this->assertEquals(1, $rows[2]['indexSelected']);
 		$this->assertEquals(1, $rows[2]['generationPriority']);
-		$this->assertSame([[Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL,2]], $sent);
+		$this->assertEquals(3, $rows[4]['generationPriority']);
+		$this->assertSame([[TEST_GENERATION_QUEUES[3],4],[Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL,2],[Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL,4]], $sent);
 		$this->assertSame(2, $search::recordSearch($library)['modelVersion']);
 		$this->assertCount(2, $search::$probes);
 	}
@@ -531,7 +548,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		// Reactivate search with no desktop demand. Model 2 and its upgrade are admitted together.
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexLastDemand=NOW()-INTERVAL 100 DAY WHERE libraryID=? AND indexSelected=1',$library,$shard);
 		Z_CONFIG::$EMBEDDING_MODELS[3] = Z_CONFIG::$EMBEDDING_MODELS[2];
-		Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 3;
+		$this->offer(3);
 		$this->assertSame(2,$this->enroll());
 		$this->assertSame([[1,TEST_GENERATION_QUEUES[2]], [2,TEST_GENERATION_QUEUES[3]],
 			[2,TEST_GENERATION_QUEUES[2]], [2,TEST_GENERATION_QUEUES[2]], [3,TEST_GENERATION_QUEUES[3]]], $jobs);
@@ -581,7 +598,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertCount(2, Zotero_ItemEmbeddings::getChanges($library,['modelVersion'=>1])['items']);
 	}
 
-	public function testSearchPreparesDefaultAndServesOldModelUntilIndexAndQueriesAreReady() {
+	public function testSearchPreparesOfferedModelAndServesOldModelUntilIndexAndQueriesAreReady() {
 		$library = $this->libraryID;
 		$shard = $this->shard;
 		$aws = Z_Core::$AWS;
@@ -607,7 +624,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		try {
 			$this->enroll();
 			Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=7,clientLastDemand=NULL WHERE libraryID=? AND modelVersion=2',$library,$shard);
-			Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 2;
+			$this->offer(2);
 			$this->assertSame(['partial'=>true,'items'=>[]], $search::search($library,'solar',5));
 			$this->assertSame(1,$search::$queriedModel);
 			$cache = $rows()[2]['indexCacheID'];
@@ -637,6 +654,10 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 			$page($results['acknowledgement']);
 			$this->assertEquals(1, $rows()[1]['indexSelected']);
 			$search::$ready = true;
+			$search::$onProbe = fn() => Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary = null;
+			$page();
+			$this->assertEquals(1, $rows()[1]['indexSelected']);
+			$this->offer(2);
 			// Another publication and a metadata write arrive after B's durable target was captured.
 			$target = (int)$rows()[2]['indexTargetVersion'];
 			Zotero_ItemEmbeddings::importItems($library,2,[(object)['itemKey'=>'WXYZ2345','itemVersion'=>10,
@@ -657,17 +678,17 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		finally { setTestAWSSDK($aws); }
 	}
 
-	public function testSupersededDefaultCannotPromoteAndReleasesItsCache() {
+	public function testSupersededOfferCannotPromoteAndReleasesItsCache() {
 		$library = $this->libraryID;
 		$this->enroll();
 		$aws = Z_Core::$AWS;
 		setTestAWSSDK($this->mockQueue(function () {}));
 		try {
-			Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 2;
+			$this->offer(2);
 			$this->assertSame(1,$this->enroll());
 			Zotero_ItemEmbeddings::importItems($library,2,[(object)['itemKey'=>'ABCD2345','itemVersion'=>10,'inputHash'=>hash('sha256','fixture text'),'vector'=>[1,0,0]]]);
 			Z_CONFIG::$EMBEDDING_MODELS[3] = Z_CONFIG::$EMBEDDING_MODELS[2];
-			Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 3;
+			$this->offer(3);
 			Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL,indexTargetVersion=0 WHERE libraryID=? AND modelVersion=2',$library,$this->shard);
 			$ready = new class extends Zotero_SemanticSearch {
 				protected static function http($body) { return ['readyModel'=>$body['readyModel']]; }
