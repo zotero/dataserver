@@ -109,35 +109,69 @@ class Zotero_SemanticSearch {
 			'selected'=>(bool)$row['indexSelected'], 'target'=>$row['indexTargetVersion'] === null ? null : (int)$row['indexTargetVersion']];
 	}
 
-	// Lock selection and cache allocation together. A request always queries the identity it renewed.
+	private static function queryModelReady($model) {
+		try {
+			$reply = static::http(['readyModel' => $model]);
+			return ($reply['readyModel'] ?? null) === $model;
+		}
+		catch (HTTPException $e) {
+			return false;
+		}
+	}
+
+	// First use prefers advertised models that already have coverage in this library.
 	public static function recordSearch($libraryID) {
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
 		$default = Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION;
 		if (!is_int($default) || !isset(Z_CONFIG::$EMBEDDING_MODELS[$default])) $default = null;
-		$rows = Zotero_LibraryEmbeddingModels::rows($libraryID, $shard);
-		$current = Zotero_LibraryEmbeddingModels::selected($rows);
-		if ($current) {
-			$model = (int)$current['modelVersion'];
-			$preparing = array_filter($rows, fn($r) => !$r['indexSelected'] && $r['indexCacheID'] !== null);
-			$expected = $default !== null && $default !== $model ? [$default] : [];
-			if (isset(Z_CONFIG::$EMBEDDING_MODELS[$model]) && array_keys($preparing) === $expected
-					&& (int)$current['searchDemand'] > time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS
-					&& (int)$current['generationPriority'] === Zotero_LibraryEmbeddingModels::generationPriority($rows, $model)) {
-				return ['modelVersion'=>$model, 'cacheID'=>$current['indexCacheID']];
+		do {
+			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID, $shard);
+			$current = Zotero_LibraryEmbeddingModels::selected($rows);
+			$candidates = [];
+			$readyModel = null;
+			if ($current) {
+				$model = (int)$current['modelVersion'];
+				$preparing = array_filter($rows, fn($r) => !$r['indexSelected'] && $r['indexCacheID'] !== null);
+				$expected = $default > $model ? [$default] : [];
+				if (isset(Z_CONFIG::$EMBEDDING_MODELS[$model]) && array_keys($preparing) === $expected
+						&& (int)$current['searchDemand'] > time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS
+						&& (int)$current['generationPriority'] === Zotero_LibraryEmbeddingModels::generationPriority($rows, $model)) {
+					return ['modelVersion'=>$model, 'cacheID'=>$current['indexCacheID']];
+				}
 			}
-		}
+			else {
+				// Query readiness belongs to the worker. Never probe while holding the library lock.
+				$candidates = Zotero_LibraryEmbeddingModels::advertisedVersions($rows, preferBackfill: true);
+				foreach ($candidates as $version) {
+					if (self::queryModelReady($version)) {
+						$readyModel = $version;
+						break;
+					}
+				}
+			}
+			$selection = self::activateSearch($libraryID, $shard, $default, $candidates, $readyModel);
+		} while ($selection === null);
+		return $selection;
+	}
+
+	private static function activateSearch($libraryID, $shard, $default, $candidates, $readyModel) {
 		Zotero_DB::query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED', false, $shard);
 		Zotero_DB::beginTransaction();
 		try {
 			$head = Zotero_LibraryEmbeddingModels::lockLibrary($libraryID,$shard);
 			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard,true);
 			$current = Zotero_LibraryEmbeddingModels::selected($rows);
-			$model = (int)($current['modelVersion'] ?? $default);
+			if (!$current && Zotero_LibraryEmbeddingModels::advertisedVersions($rows, preferBackfill: true) !== $candidates) {
+				// Candidate order changed during the probes. Recheck outside this transaction.
+				Zotero_DB::commit();
+				return null;
+			}
+			$model = (int)($current['modelVersion'] ?? $readyModel);
 			if (!$model || !isset(Z_CONFIG::$EMBEDDING_MODELS[$model])) throw new HTTPException('Serving model unavailable',503);
 			$cache = $current['indexCacheID'] ?? bin2hex(random_bytes(16));
 			$cold = !$current || !Zotero_LibraryEmbeddingModels::searchActive($rows,$current);
 			$renew = (int)($current['searchDemand'] ?? 0) <= time()-Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS;
-			$upgrade = $default !== $model ? $default : null;
+			$upgrade = $default > $model ? $default : null;
 			$retired = [];
 			foreach ($rows as $version => $row) {
 				if ($row['indexCacheID'] === null || $version === $model || $version === $upgrade) continue;
@@ -191,7 +225,8 @@ class Zotero_SemanticSearch {
 		// Release the library write lock before contacting SQS so a slow send cannot block item saves.
 		foreach ($retired as $version => $id) self::retireCache($libraryID,(int)$version,$id);
 		if (($cold || $reprioritized) && empty($rows[$model]['covered'])
-				&& Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$model,$priority,0,$reprioritized ? $head : null) === 'unavailable') {
+				&& Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$model,$priority,0,$reprioritized ? $head : null) === 'unavailable'
+				&& !isset($rows[$model]['coveredLibraryVersion'])) {
 			// A failed generation send still leaves retained hits available to search.
 			$cache = $current['indexCacheID'] ?? null;
 		}
@@ -260,14 +295,7 @@ class Zotero_SemanticSearch {
 		if ($model !== Z_CONFIG::$SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION) return;
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
 		// Query readiness is checked ahead of the library transaction. Serving hosts must share model definitions.
-		try {
-			$ready = static::http(['readyModel' => $model]);
-		}
-		catch (HTTPException $e) {
-			// Leave A usable and release this library's FIFO group. The next warm search retries B.
-			return;
-		}
-		if (($ready['readyModel'] ?? null) !== $model) return;
+		if (!self::queryModelReady($model)) return;
 		Zotero_DB::beginTransaction();
 		try {
 			Zotero_LibraryEmbeddingModels::lockLibrary($libraryID, $shard);

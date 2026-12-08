@@ -72,7 +72,7 @@ class Z_CONFIG {
 	// Model policy and compatibility are described in semantic-architecture.md.
 	// Match the processor's pinned encoder and vector width. Incompatible query/document
 	// encoders need distinct model versions even if their vector widths match.
-	// Desktop tries advertised models in this order. Removal retires a model for all libraries.
+	// Removal retires a model for all libraries.
 	// Switch serving libraries first. Hiding an entry with advertised=false affects discovery only.
 	public static $EMBEDDING_MODELS = [
 		1 => [
@@ -85,7 +85,7 @@ class Z_CONFIG {
 	// When shortening this interval, retain the old upload cutoff until pending generation passes finish.
 	public static $EMBEDDING_LEASE_REFRESH_SECONDS = 3600;
 	public static $EMBEDDING_SQL_RETENTION_SECONDS = 15552000;
-	// Online searches select or start preparing this model. Null keeps existing selections.
+	// Online search can prepare this model as an upgrade. Null keeps existing selections.
 	public static $SEMANTIC_SEARCH_DEFAULT_MODEL_VERSION = 1;
 	public static $SEMANTIC_SEARCH_REQUEST_INTERVAL = 60;
 	// After warmth expires, stop following edits. Keep the ES cache until retention expires so a

@@ -187,6 +187,8 @@ Clients can call `GET /items/{key}/sdt` independently of embedding generation to
 
 Assuming the new model offers only an incremental improvement and the old model is still good enough, we can upgrade gradually to avoid spikes in compute demand. Making new items searchable quickly takes priority, even on the old model.
 
+On first use, desktop picks the first supported model in `Zotero-Embedding-Models`, which lists covered models first and orders each group newest first. Online search tries advertised models with confirmed coverage first, then active backfills for the library, then the remaining models. Within each group it picks the newest model its workers can serve.
+
 A library’s next online search starts its upgrade. The old model continues serving searches and generating embeddings for new items. Once the new index catches up, Dataserver switches the library and queues its old Elasticsearch cache for removal.
 
 A user can start the desktop model upgrade, or we can trigger it remotely. Desktop requests embeddings for both models and keeps searching with the old one. Each library switches once the new model catches up there and is ready for offline search. Desktop then clears that library’s old embeddings.

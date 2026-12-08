@@ -16,6 +16,18 @@ class Zotero_LibraryEmbeddingModels {
 	public const BACKFILL = 2;
 	public const UPGRADE = 3;
 
+	public static function advertisedVersions($rows, bool $preferBackfill = false) {
+		$versions = array_keys(array_filter(Z_CONFIG::$EMBEDDING_MODELS, fn($model) => $model['advertised'] ?? true));
+		// Zero is confirmed coverage. Later edits do not erase the benefit of a completed first scan.
+		$rank = static function ($version) use ($rows, $preferBackfill) {
+			$row = $rows[$version] ?? null;
+			if (isset($row['coveredLibraryVersion'])) return 2;
+			return (int)($preferBackfill && self::hasActiveBackfill($rows, $row));
+		};
+		usort($versions, static fn($a, $b) => ($rank($b) <=> $rank($a)) ?: ($b <=> $a));
+		return $versions;
+	}
+
 	public static function validateQueueConfig() {
 		$queues = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS ?? [];
 		$used = array_filter([Z_CONFIG::$SEMANTIC_SEARCH_QUEUE_URL ?? '', Z_CONFIG::$SDT_QUEUE_URL ?? '']);
@@ -30,12 +42,16 @@ class Zotero_LibraryEmbeddingModels {
 		if (count(array_unique($used)) !== count($used)) throw new Exception('Separate semantic FIFOs required');
 	}
 
+	private static function hasActiveBackfill($rows, $row) {
+		return (int)($row['generationPriority'] ?? 0) === self::BACKFILL
+			&& ($row['clientRetained'] || self::searchActive($rows, $row));
+	}
+
 	// Choose under the library lock so simultaneous requests agree on the first backfill.
 	public static function generationPriority($rows, $model, $servingPriority = null) {
 		$row = $rows[$model] ?? null;
 		if (isset($row['coveredLibraryVersion'])) return (int)($row['generationPriority'] ?? self::LIVE);
-		if ($row && (int)$row['generationPriority'] === self::BACKFILL
-				&& ($row['clientRetained'] || self::searchActive($rows, $row))) return self::BACKFILL;
+		if (self::hasActiveBackfill($rows, $row)) return self::BACKFILL;
 
 		// The serving model can acquire demand in the same transaction that admits an upgrade.
 		if (in_array($servingPriority, [self::LIVE, self::BACKFILL], true)) return self::UPGRADE;
