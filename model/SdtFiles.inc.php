@@ -49,7 +49,7 @@ class Zotero_SdtFiles {
 		};
 	}
 	public static function key($artifact) {
-		return "sdt/{$artifact['sourceHash']}/{$artifact['packVersion']}/{$artifact['schemaVersion']}/{$artifact['processorType']}/{$artifact['processorVersion']}.sdt";
+		return "{$artifact['sourceHash']}/{$artifact['packVersion']}/{$artifact['schemaVersion']}/{$artifact['processorType']}/{$artifact['processorVersion']}.sdt";
 	}
 
 	// All readers can use older SDT. Select the newest successful format for each source.

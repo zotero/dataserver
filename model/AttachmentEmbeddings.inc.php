@@ -12,7 +12,7 @@
 
 class Zotero_AttachmentEmbeddings {
 	public static function key($sourceHash,$modelVersion) {
-		return "embeddings/$modelVersion/$sourceHash";
+		return "$modelVersion/$sourceHash";
 	}
 	// Resolve published bindings against current master files and shared artifacts in one bounded read.
 	private static function files($rows,$modelVersion) {

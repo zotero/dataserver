@@ -217,7 +217,7 @@ class SdtFilesTest extends \PHPUnit\Framework\TestCase {
 			$url=parse_url($e->getMessage());
 			$this->assertSame('https',$url['scheme']);
 			$this->assertSame('sdt-test.s3.amazonaws.com',$url['host']);
-			$this->assertSame('/sdt/'.$this->sourceHash.'/1/1.10.0/1/15.sdt',$url['path']);
+			$this->assertSame('/'.$this->sourceHash.'/1/1.10.0/1/15.sdt',$url['path']);
 			parse_str($url['query'],$query);
 			$this->assertSame('60',$query['X-Amz-Expires']);
 			$this->assertSame('application/octet-stream',$query['response-content-type']);

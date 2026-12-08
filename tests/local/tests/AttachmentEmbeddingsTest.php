@@ -129,7 +129,7 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 				$url=parse_url($e->getMessage());
 				$this->assertSame('https',$url['scheme']);
 				$this->assertSame('embeddings-test.s3.amazonaws.com',$url['host']);
-				$this->assertSame('/'.Zotero_AttachmentEmbeddings::key($this->sourceHash,1),$url['path']);
+				$this->assertSame('/1/'.$this->sourceHash,$url['path']);
 				parse_str($url['query'],$query);
 				$this->assertSame('60',$query['X-Amz-Expires']);
 				$this->assertSame('private, no-store',$query['response-cache-control']);
@@ -156,10 +156,10 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 			$read = fn() => Zotero_SemanticSearch::indexing($this->libraries[0],(object)['modelVersion'=>1,'limit'=>1,'maxResponseBytes'=>4194304]);
 			Zotero_DB::query("INSERT INTO sdtFiles (sourceHash,packVersion,schemaVersion,processorType,processorVersion,size) VALUES (?,1,'1.2.0',1,14,20),(?,1,'9.0.0',1,99,20)", [$this->sourceHash,$this->sourceHash]);
 			$page = $read();
-			$this->assertSame("sdt/{$this->sourceHash}/1/9.0.0/1/99.sdt",$page['items'][0]['sdtKey']);
+			$this->assertSame("{$this->sourceHash}/1/9.0.0/1/99.sdt",$page['items'][0]['sdtKey']);
 			$this->assertSame(['bytes'=>7],$page['items'][0]['artifact']);
 			Zotero_DB::query('UPDATE sdtFiles SET size=NULL,failureCode=1 WHERE sourceHash=? AND processorVersion IN (15,99)',$this->sourceHash);
-			$this->assertSame("sdt/{$this->sourceHash}/1/1.2.0/1/14.sdt",$read()['items'][0]['sdtKey']);
+			$this->assertSame("{$this->sourceHash}/1/1.2.0/1/14.sdt",$read()['items'][0]['sdtKey']);
 			Zotero_DB::query('DELETE FROM sdtFiles WHERE sourceHash=? AND processorVersion=14',$this->sourceHash);
 			try { $read(); $this->fail('Absence of a successful extraction must block acknowledgement'); }
 			catch (HTTPException $e) { $this->assertSame(503,$e->getCode()); }
