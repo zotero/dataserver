@@ -31,7 +31,7 @@ class Zotero_SdtFiles {
 	// A pending reply requires a confirmed send to the separate interactive queue.
 	public static function requestSDT($libraryID, $itemKey, $md5) {
 		$queue = Z_CONFIG::$SDT_QUEUE_URL;
-		if ($queue === Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URL) throw new Exception('Separate interactive SDT queue required');
+		Zotero_LibraryEmbeddingModels::validateQueueConfig();
 		$job = [
 			'libraryID'=>$libraryID,'itemKey'=>$itemKey,
 			'md5'=>$md5

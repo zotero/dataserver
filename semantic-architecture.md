@@ -18,7 +18,7 @@
                                                                       │                          │                                                  │     Missing: extract original   ╶┼── │ ─── GET /{md5} (signed URL) ────▶│ zoterofilestorage │ zotero-sdt │ zotero-embeddings │
       Desktop                                                         │                          │◀────────────── POST /sdt/register ───────────────┼╴      Upload & register SDT     ╶┼── │ ─┐                               └───────────────────┴─────▲──────┴─────────▲─────────┘
 ┌──────────────────┐                                                  ├─────── Embeddings ───────┤                                                  ├────── Embedding generation ──────┤   │  └─ PUT /{md5}/{target}.sdt ───────────────────────────────┘                │
-│ Sync embeddings ╶┼────── GET <userOrGroupPrefix>/embeddings ───────▶│ If generation is behind ┬┼──── SQS embedding generation (by libraryID) ────▶│ Generate missing embeddings      │   │                                                                             │
+│ Sync embeddings ╶┼────── GET <userOrGroupPrefix>/embeddings ───────▶│ If generation is behind ┬┼── SQS live / backfill / upgrade (by libraryID) ─▶│ Generate missing embeddings      │   │                                                                             │
 │    Wake sync     │◀───── embeddingsUpdated (via stream-server) ─────┼╴    Publish results     ││◀ POST /embeddings/libraries/{libraryID}/process ─┼╴↻ Send results, get next batch   │   │                                                                             │
 │                  │    ┄┄── Online search, edits or file uploads ───▶┼─────────────────────────┘│                                                  │     Item: reuse or embed         │   │                                                                             │
 │  Get attachment  │                                                  │                          │◀────── POST /embeddings/attachments/lookup ──────┼╴    Attachment: reuse if ready   │   │                                                                             │
@@ -48,6 +48,8 @@
 **Online search.** Search starts generation and indexing for the library for 90 days.
 
 **File uploads.** Uploading a PDF after its metadata has synced leaves the item version unchanged, so there’s no clean way to avoid triggering embedding generation on upload.
+
+**Generation priority.** The first model requested for a library gets backfill priority, including after purge. Additional models get upgrade priority while another requested model has coverage or its first backfill is underway. If every other covered or backfilling model is retired or its demand expires, the next requested upgrade gets backfill priority. Once a model’s first scan is confirmed, new work goes to live.
 
 ### Group libraries
 
@@ -81,7 +83,7 @@ The planned deployment uses a pool of semantic-processor workers, with a load ba
 
 ### Embedding generation
 
-Each worker processes multiple libraries concurrently in 60-second turns, one model per turn. The generation FIFO groups jobs by library, so normally only one worker in the pool generates embeddings for a given library at a time. At the time limit, the worker finishes its current item. It requeues unfinished work on the same FIFO for any worker to resume, then deletes the current message.
+Each worker processes multiple libraries concurrently in 60-second turns, one model per turn. One worker pool takes live work first, then backfills, then upgrades. Each FIFO groups jobs by library, so a library’s live edits can run alongside its model upgrade when capacity allows. At the time limit, the worker finishes its current item. It requeues unfinished work on the same FIFO for any worker to resume, then deletes the current message.
 
 Regular items, notes, and annotations get one vector each for nonempty input. Oversized text is truncated before embedding. Unchanged input reuses its vector when available. Attachments get one vector per SDT chunk. Each library adopts shared attachment embeddings on its own turn. A successful empty result needs no S3 file.
 

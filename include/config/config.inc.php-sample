@@ -150,7 +150,7 @@ class Z_CONFIG {
 	public static $CACHE_ENABLED_ITEM_RESPONSE_JSON = true;
 
 	public static $REINDEX_QUEUE_URL = "";
-	public static $SEMANTIC_PROCESSOR_QUEUE_URL = ''; // Background processing FIFO
+	public static $SEMANTIC_PROCESSOR_QUEUE_URLS = []; // Generation FIFOs keyed by priority: 1 live, 2 backfill, 3 upgrade
 	public static $SEMANTIC_INDEXING_QUEUE_URL = '';
 	public static $SDT_QUEUE_URL = '';
 }
