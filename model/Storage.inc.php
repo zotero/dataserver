@@ -410,7 +410,8 @@ class Zotero_Storage {
 							'CopySource' => Z_CONFIG::$S3_BUCKET . '/'
 								. urlencode($key),
 							'Key' => $localInfo['hash'],
-							'ACL' => 'private'
+							'ACL' => 'private',
+							'StorageClass' => 'INTELLIGENT_TIERING'
 						]);
 					}
 					catch (\Aws\S3\Exception\S3Exception $e) {
@@ -778,6 +779,7 @@ class Zotero_Storage {
 				['Content-MD5' => $contentMD5],
 				['content-length-range', $info->size, $info->size],
 				['success_action_status' => $successStatus],
+				['x-amz-storage-class' => 'INTELLIGENT_TIERING'],
 				['x-amz-credential' => $credentials],
 				['x-amz-algorithm' => $algorithm],
 				['x-amz-date' => $date]
@@ -804,6 +806,7 @@ class Zotero_Storage {
 			"acl"  => 'private',
 			'Content-MD5' => $contentMD5,
 			"success_action_status"  => $successStatus,
+			"x-amz-storage-class" => 'INTELLIGENT_TIERING',
 			"policy"  => $base64Policy,
 			"x-amz-algorithm"  => $algorithm,
 			"x-amz-credential"  => $credentials,
