@@ -47,7 +47,9 @@ class StorageController extends ApiController {
 
 		$this->allowMethods(array('POST'));
 		$sql = "DELETE SFI FROM storageFileItems SFI JOIN items USING (itemID) WHERE libraryID=?";
-		Zotero_DB::query($sql, $this->objectLibraryID, Zotero_Shards::getByLibraryID($this->objectLibraryID));
+		if (Zotero_DB::query($sql, $this->objectLibraryID, Zotero_Shards::getByLibraryID($this->objectLibraryID))) {
+			Zotero_SemanticSearch::queueRefresh((int) $this->objectLibraryID);
+		}
 		Zotero_Storage::clearUserUsage(Zotero_Libraries::getOwner($this->objectLibraryID));
 		
 		$sql = "DELETE FROM storageFileLibraries WHERE libraryID = ?";

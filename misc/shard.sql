@@ -111,6 +111,18 @@ CREATE TABLE `publicationsItems` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
 
+-- One library-owned reference per attachment/model; artifacts live in master/S3.
+CREATE TABLE `itemAttachmentEmbeddings` (
+  `itemID` bigint unsigned NOT NULL,
+  `libraryID` int unsigned NOT NULL,
+  `modelVersion` int unsigned NOT NULL,
+  `embeddingsVersion` int unsigned NOT NULL,
+  `failureCode` tinyint unsigned DEFAULT NULL,
+  CONSTRAINT `itemAttachmentFailureCode` CHECK (`failureCode` > 0),
+  PRIMARY KEY (`itemID`,`modelVersion`),
+  KEY `libraryModelVersion` (`libraryID`,`modelVersion`,`embeddingsVersion`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
 CREATE TABLE `itemAttachments` (
   `itemID` bigint unsigned NOT NULL,
   `sourceItemID` bigint unsigned DEFAULT NULL,
@@ -220,10 +232,25 @@ CREATE TABLE `items` (
   `version` int(10) unsigned NOT NULL DEFAULT '1',
   PRIMARY KEY (`itemID`),
   UNIQUE KEY `key` (`libraryID`,`key`),
+  KEY `libraryVersion` (`libraryID`,`version`),
   KEY `itemTypeID` (`itemTypeID`),
   KEY `serverDateModified` (`serverDateModified`)
 ) ENGINE=InnoDB  DEFAULT CHARSET=utf8;
 
+
+
+-- One published item outcome per model; NULL vector means successful empty content.
+CREATE TABLE `itemEmbeddings` (
+  `itemID` bigint unsigned NOT NULL,
+  `libraryID` int unsigned NOT NULL,
+  `modelVersion` int unsigned NOT NULL,
+  `embeddingsVersion` int unsigned NOT NULL,
+  `vector` blob DEFAULT NULL, -- Little-endian IEEE754 float32; dimensions * 4 bytes, or successful empty
+  `inputHash` binary(32) NOT NULL, -- SHA-256 of the prepared input before truncation
+  `checkedItemVersion` int unsigned DEFAULT NULL, -- NULL requests a recheck and keeps the published result.
+  PRIMARY KEY (`itemID`, `modelVersion`),
+  KEY `libraryModelVersion` (`libraryID`, `modelVersion`, `embeddingsVersion`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
 
 CREATE TABLE `itemTags` (
@@ -296,12 +323,35 @@ CREATE TABLE `settings` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
 
+-- Client sync demand and the searchable cache for one library/model.
+-- indexTargetVersion pins the publication head once generation is covered. If a group edit publishes
+-- 501 after the target is set to 500, the switch can proceed when Elasticsearch acknowledges 500.
+CREATE TABLE `libraryEmbeddingModels` (
+  `libraryID` int unsigned NOT NULL,
+  `modelVersion` int unsigned NOT NULL,
+  `coveredLibraryVersion` int unsigned DEFAULT NULL, -- Metadata versions fully checked through this point. NULL means unknown.
+  `generationPriority` tinyint unsigned DEFAULT NULL, -- Assigned on demand: 1 live, 2 backfill, 3 upgrade.
+  `indexTargetVersion` int unsigned DEFAULT NULL,
+  `clientLastDemand` timestamp NULL DEFAULT NULL,
+  `indexLastDemand` timestamp NULL DEFAULT NULL,
+  `indexSelected` tinyint unsigned DEFAULT NULL,
+  `indexCacheID` char(32) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL,
+  `indexEmbeddingsVersion` int unsigned NOT NULL DEFAULT 0, -- Publications confirmed searchable through this point in the current cache.
+  PRIMARY KEY (`libraryID`, `modelVersion`),
+  -- NULL permits multiple unselected models. A single 1 selects the serving model for this library.
+  UNIQUE KEY `selection` (`libraryID`, `indexSelected`),
+  CHECK (`generationPriority` BETWEEN 1 AND 3),
+  CHECK (`indexSelected` IS NULL OR (`indexSelected` = 1 AND `indexCacheID` IS NOT NULL)),
+  CHECK (`indexCacheID` IS NOT NULL OR `indexEmbeddingsVersion` = 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
 CREATE TABLE `shardLibraries` (
   `libraryID` int unsigned NOT NULL,
   `libraryType` enum('user','group','publications') NOT NULL,
   `lastUpdated` timestamp NOT NULL DEFAULT '0000-00-00 00:00:00',
   `version` int unsigned NOT NULL DEFAULT '1',
   `storageUsage` bigint NOT NULL DEFAULT '0',
+  `embeddingsVersion` int unsigned NOT NULL DEFAULT '0', -- Latest embedding publication across all models in this library
   PRIMARY KEY (`libraryID`),
   KEY `libraryType` (`libraryType`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
@@ -466,3 +516,14 @@ ALTER TABLE `syncDeleteLogKeys`
 
 ALTER TABLE `tags`
   ADD CONSTRAINT `tags_ibfk_1` FOREIGN KEY (`libraryID`) REFERENCES `shardLibraries` (`libraryID`) ON DELETE CASCADE;
+
+ALTER TABLE `itemEmbeddings`
+  ADD CONSTRAINT `itemEmbeddings_ibfk_1` FOREIGN KEY (`itemID`) REFERENCES `items` (`itemID`) ON DELETE CASCADE,
+  ADD CONSTRAINT `itemEmbeddings_ibfk_2` FOREIGN KEY (`libraryID`) REFERENCES `shardLibraries` (`libraryID`) ON DELETE CASCADE;
+
+ALTER TABLE `itemAttachmentEmbeddings`
+  ADD CONSTRAINT `itemAttachmentEmbeddings_ibfk_1` FOREIGN KEY (`itemID`) REFERENCES `storageFileItems` (`itemID`) ON DELETE CASCADE,
+  ADD CONSTRAINT `itemAttachmentEmbeddings_ibfk_2` FOREIGN KEY (`libraryID`) REFERENCES `shardLibraries` (`libraryID`) ON DELETE CASCADE;
+
+ALTER TABLE `libraryEmbeddingModels`
+  ADD CONSTRAINT `libraryEmbeddingModels_ibfk_1` FOREIGN KEY (`libraryID`) REFERENCES `shardLibraries` (`libraryID`) ON DELETE CASCADE;

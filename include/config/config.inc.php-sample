@@ -24,6 +24,8 @@ class Z_CONFIG {
 	public static $S3_BUCKET = '';
 	public static $S3_BUCKET_CACHE = '';
 	public static $S3_BUCKET_FULLTEXT = '';
+	public static $S3_BUCKET_SDT = '';
+	public static $S3_BUCKET_EMBEDDINGS = '';
 	// DynamoDB table holding per-library full-text indexing state (deindexed flag).
 	// Shared with the full-text-indexer and purge scripts.
 	public static $FULLTEXT_INDEXING_TABLE = "FullTextIndexing";
@@ -62,6 +64,32 @@ class Z_CONFIG {
 	);
 	
 	public static $SEARCH_HOSTS = [''];
+
+	// Semantic-search query backend; an empty URL disables public search.
+	public static $SEMANTIC_SEARCH_URL = ''; // Private warmed semantic-processor HTTP origin
+	public static $SEMANTIC_SEARCH_TIMEOUT_MS = 5000;
+
+	// Model policy and compatibility are described in semantic-architecture.md.
+	// Match the processor's pinned encoder and vector width. Incompatible query/document
+	// encoders need distinct model versions even if their vector widths match.
+	// Removal retires a model for all libraries.
+	// Switch serving libraries first. Hiding an entry with advertised=false affects discovery only.
+	public static $EMBEDDING_MODELS = [
+		1 => [
+			'modelId' => 'hotchpotch/bekko-embedding-v1-a25m',
+			'revision' => '44f0b8af0f487acd0ccf1a7cb7ae7a29a6dfc09c',
+			'dimensions' => 384,
+		]
+	];
+	// Refresh coalesces demand writes. SQL retention runs from the later of desktop and search demand.
+	// When shortening this interval, retain the old upload cutoff until pending generation passes finish.
+	public static $EMBEDDING_LEASE_REFRESH_SECONDS = 3600;
+	public static $EMBEDDING_SQL_RETENTION_SECONDS = 15552000;
+	public static $SEMANTIC_SEARCH_REQUEST_INTERVAL = 60;
+	// After warmth expires, stop following edits. Keep the ES cache until retention expires so a
+	// returning search can serve retained hits while the index catches up.
+	public static $SEMANTIC_SEARCH_WARM_SECONDS = 7776000;
+	public static $SEMANTIC_SEARCH_RETENTION_SECONDS = 15552000;
 	
 	public static $GLOBAL_ITEMS_URL = '';
 	
@@ -103,5 +131,8 @@ class Z_CONFIG {
 	public static $CACHE_ENABLED_ITEM_RESPONSE_JSON = true;
 
 	public static $REINDEX_QUEUE_URL = "";
+	public static $SEMANTIC_PROCESSOR_QUEUE_URLS = []; // Generation FIFOs keyed by priority: 1 live, 2 backfill, 3 upgrade
+	public static $SEMANTIC_SEARCH_QUEUE_URL = ''; // FIFO for search indexing, refresh and cache retirement
+	public static $SDT_QUEUE_URL = ''; // Interactive FIFO; separate from background processing
 }
 ?>

@@ -59,13 +59,14 @@ class Zotero_Storage {
 		}
 	}
 	
-	public static function getDownloadURL(Zotero_Item $item, $ttl=60) {
+	public static function getDownloadURL(Zotero_Item $item, $ttl=60, $expectedHash=null) {
 		if (!$item->isAttachment()) {
 			throw new Exception("Item $item->id is not an attachment");
 		}
 		
 		$info = self::getLocalFileItemInfo($item);
-		if (!$info) {
+		// A worker may have looked up the attachment just before a file replacement.
+		if (!$info || ($expectedHash !== null && strtolower($info['hash']) !== $expectedHash)) {
 			return false;
 		}
 		
@@ -544,6 +545,7 @@ class Zotero_Storage {
 		}
 		
 		Zotero_DB::beginTransaction();
+		$shardID = Zotero_Shards::getByLibraryID($item->libraryID);
 
 		// Write to master first so that if the master connection dies, we haven't
 		// written to the shard yet. A storageFileLibraries row without a
@@ -571,6 +573,13 @@ class Zotero_Storage {
 		}
 		$item->save();
 		
+		// Invalidate this item's published binding in the same transaction as the rebind.
+		// The shared file may still be published by other items or libraries.
+		$sql = "DELETE E FROM itemAttachmentEmbeddings E JOIN storageFileItems F USING (itemID)
+				WHERE E.itemID=? AND (F.storageFileID<>? OR F.size<>?)";
+		if (Zotero_DB::query($sql, [$item->id, $storageFileID, $info->size], $shardID)) {
+			Zotero_SemanticSearch::queueRefresh($item->libraryID, [$item->key]);
+		}
 		// Note: We set the size on the shard so that usage queries are instantaneous
 		$sql = "INSERT INTO storageFileItems (storageFileID, itemID, mtime, size) VALUES (?,?,?,?) AS new
 				ON DUPLICATE KEY UPDATE storageFileID=new.storageFileID, mtime=new.mtime, size=new.size";
@@ -603,8 +612,10 @@ class Zotero_Storage {
 		
 		Zotero_DB::beginTransaction();
 		
-		$sql = "DELETE FROM storageFileItems WHERE storageFileID=?";
-		Zotero_DB::query($sql, $storageFileID, $shardID);
+		$sql = "DELETE FROM storageFileItems WHERE itemID=?";
+		if (Zotero_DB::query($sql, $itemID, $shardID)) {
+			Zotero_SemanticSearch::queueRefresh($libraryID, [$item->key]);
+		}
 		
 		self::clearUserUsage(Zotero_Libraries::getOwner($libraryID));
 		self::deleteFileLibraryReference($storageFileID, $libraryID);

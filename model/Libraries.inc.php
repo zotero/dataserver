@@ -526,6 +526,11 @@ class Zotero_Libraries {
 		
 		$shardID = Zotero_Shards::getByLibraryID($libraryID);
 		
+		// Match ordinary writes: lock the library before deleting its rows to avoid
+		// deadlocks with writers that already hold the library lock.
+		Zotero_DB::valueQuery(
+			"SELECT libraryID FROM shardLibraries WHERE libraryID=? FOR UPDATE", $libraryID, $shardID
+		);
 		self::deleteCachedData($libraryID);
 		
 		// Because of the foreign key constraint on the itemID, delete MySQL full-text rows
@@ -581,6 +586,7 @@ class Zotero_Libraries {
 		self::updateVersionAndTimestamp($libraryID);
 		
 		Zotero_Notifier::trigger("clear", "library", $libraryID);
+		Zotero_SemanticSearch::queueRefresh($libraryID);
 		
 		Zotero_DB::commit();
 	}

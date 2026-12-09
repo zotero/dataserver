@@ -117,6 +117,14 @@ describe('Permissions', function () {
 		assert200(response);
 	});
 
+	it('requires file access for embedding sync and downloads from a publicly readable group', async function () {
+		API.useAPIKey(config.get('user2APIKey'));
+		let groupID = config.get('ownedPublicGroupID');
+		assert200(await API.groupGet(groupID, 'items'));
+		assert403(await API.groupGet(groupID, 'embeddings?modelVersion=1'));
+		assert403(await API.groupGet(groupID, 'items/ABCD2345/embeddings?modelVersion=1'));
+	});
+
 	// PHP: test_shouldnt_be_able_to_write_to_group_using_key_with_library_read_access
 	it("shouldn't be able to write to group using key with library read access", async function () {
 		// Set key to read-only
