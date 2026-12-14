@@ -158,7 +158,7 @@ class Zotero_SemanticSearch {
 		Zotero_DB::beginTransaction();
 		try {
 			$head = Zotero_LibraryEmbeddingModels::lockLibrary($libraryID,$shard);
-			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard,true);
+			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard,true,checkPending: $offer !== null);
 			$current = Zotero_LibraryEmbeddingModels::selected($rows);
 			if (!$current && Zotero_LibraryEmbeddingModels::advertisedVersions($rows, preferBackfill: true) !== $candidates) {
 				// Candidate order changed during the probes. Recheck outside this transaction.
@@ -198,9 +198,10 @@ class Zotero_SemanticSearch {
 				$preparePriority = Zotero_LibraryEmbeddingModels::generationPriority($rows, $upgrade, $priority);
 				if (!isset($candidate['indexCacheID'])) {
 					$id = bin2hex(random_bytes(16));
-					// Desktop may already have generated B. Pin the publication head while holding the library lock.
-					$target = empty($candidate['covered']) ? null : (int)Zotero_DB::valueQuery(
-						'SELECT embeddingsVersion FROM shardLibraries WHERE libraryID=?',$libraryID,$shard);
+					// Metadata coverage can be current while a late upload still needs embeddings.
+					$ready = !empty($candidate['covered']) && !$candidate['hasPending'];
+					$target = $ready ? (int)Zotero_DB::valueQuery(
+						'SELECT embeddingsVersion FROM shardLibraries WHERE libraryID=?',$libraryID,$shard) : null;
 					Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,indexCacheID,indexTargetVersion,generationPriority) VALUES (?,?,?,?,?)
 						ON DUPLICATE KEY UPDATE indexCacheID=?,indexTargetVersion=?,generationPriority=?',[$libraryID,$upgrade,$id,$target,$preparePriority,$id,$target,$preparePriority],$shard);
 					if ($target === null) $prepare = $id;
@@ -210,7 +211,7 @@ class Zotero_SemanticSearch {
 						[$preparePriority,$libraryID,$upgrade],$shard);
 					if ($candidate['indexTargetVersion'] === null) $prepare = $candidate['indexCacheID'];
 				}
-				elseif (($renew && $candidate['indexTargetVersion'] === null) || ($cold && !$candidate['covered'])) {
+				elseif ($renew && $candidate['indexTargetVersion'] === null) {
 					// A lost queue hint leaves the same cache available for retry at the next demand refresh.
 					$prepare = $candidate['indexCacheID'];
 				}
@@ -223,14 +224,14 @@ class Zotero_SemanticSearch {
 		}
 		// Release the library write lock before contacting SQS so a slow send cannot block item saves.
 		foreach ($retired as $version => $id) self::retireCache($libraryID,(int)$version,$id);
-		if (($cold || $reprioritized) && empty($rows[$model]['covered'])
-				&& Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$model,$priority,0,$reprioritized ? $head : null) === 'unavailable'
-				&& !isset($rows[$model]['coveredLibraryVersion'])) {
+		// Start full scans here. The same search requests incremental work in requestIndexing().
+		if (($cold || $reprioritized) && !isset($rows[$model]['coveredLibraryVersion'])
+				&& Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$model,$priority,0,$head) === 'unavailable') {
 			// A failed generation send still leaves retained hits available to search.
 			$cache = $current['indexCacheID'] ?? null;
 		}
 		if ($prepare !== null) {
-			// A recent upload can belong to an item older than B's coverage.
+			// The upgrade pass pins its own publication target for this cache.
 			Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$upgrade,$preparePriority,0,$head,indexCacheID: $prepare);
 		}
 		return ['modelVersion'=>$model,'cacheID'=>$cache];
@@ -265,6 +266,7 @@ class Zotero_SemanticSearch {
 	private static function cacheCaughtUp($libraryID, $model, $cache, $shard) {
 		return (bool)Zotero_DB::valueQuery("SELECT M.coveredLibraryVersion IS NOT NULL
 			AND NOT EXISTS (SELECT 1 FROM items I WHERE I.libraryID=M.libraryID AND I.version>M.coveredLibraryVersion)
+			AND NOT " . Zotero_LibraryEmbeddingModels::pendingUploadsSQL() . "
 			AND NOT " . self::pendingPublicationsSQL() . " FROM libraryEmbeddingModels M
 			WHERE M.libraryID=? AND M.modelVersion=? AND M.indexCacheID=?", [$libraryID,$model,$cache], $shard);
 	}
@@ -321,10 +323,11 @@ class Zotero_SemanticSearch {
 
 	public static function requestIndexing($libraryID) {
 		$queue = Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL ?? '';
-		if ($queue === '') return;
+		if ($queue === '' && empty(Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS)) return;
 		try {
 			self::validateIndexingConfig();
-			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,Zotero_Shards::getByLibraryID($libraryID));
+			$shard = Zotero_Shards::getByLibraryID($libraryID);
+			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard,checkPending: true);
 			$models = array_filter($rows,fn($r) => Zotero_LibraryEmbeddingModels::searchActive($rows,$r));
 			if (!$models) return;
 			$interval = Z_CONFIG::$SEMANTIC_SEARCH_REQUEST_INTERVAL;
@@ -341,18 +344,20 @@ class Zotero_SemanticSearch {
 				Z_Core::logError('Search indexing throttle unavailable: ' . get_class($e));
 				$redis = null;
 			}
+			// Send catch-ups for both models before an indexing queue failure can interrupt recovery.
 			foreach ($models as $target => $row) {
-				self::sendIndexing(['libraryID'=>$libraryID,'modelVersion'=>$target]);
-				// A search can be the first hint after a metadata change. Reuse the throttled request
-				// and the version index without rediscovering old files.
 				$covered = $row['coveredLibraryVersion'];
 				// TODO: If the initial SQS send failed, the next online search should retry from zero.
 				// Coverage is also NULL during a running first scan, so coalesce retries per library and model.
-				if ($covered !== null && !$row['covered']
-						&& Zotero_DB::valueQuery('SELECT 1 FROM items WHERE libraryID=? AND version>? LIMIT 1',
-							[$libraryID,$covered],Zotero_Shards::getByLibraryID($libraryID))) {
-					Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$target,$row['generationPriority'],(int)$covered);
+				if ($covered === null || (!$row['indexSelected'] && $row['indexTargetVersion'] === null)) continue;
+				if ($row['hasPending'] || (!$row['covered'] && Zotero_DB::valueQuery(
+						'SELECT 1 FROM items WHERE libraryID=? AND version>? LIMIT 1',[$libraryID,$covered],$shard))) {
+					Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$target,$row['generationPriority'],(int)$covered,(int)$row['head']);
 				}
+			}
+			if ($queue === '') return;
+			foreach ($models as $target => $row) {
+				self::sendIndexing(['libraryID'=>$libraryID,'modelVersion'=>$target]);
 			}
 		}
 		catch (Throwable $e) {

@@ -85,7 +85,7 @@ The planned deployment uses a pool of semantic-processor workers, with a load ba
 
 Each worker processes multiple libraries concurrently in 60-second turns, one model per turn. One worker pool takes live work first, then backfills, then upgrades. Each FIFO groups jobs by library, so a library’s live edits can run alongside its model upgrade when capacity allows. At the time limit, the worker finishes its current item. It requeues unfinished work on the same FIFO for any worker to resume, then deletes the current message.
 
-Workers process metadata changes, then pending uploads. Replacements that change the attachment MD5 or MIME type get a new item version and need no pending row. While online search is active, each such replacement and the first pending upload per model trigger generation.
+Workers process metadata changes, then pending uploads. Replacements that change the attachment MD5 or MIME type get a new item version and need no pending row. While online search is active, each such replacement and the first pending upload per model trigger generation. Desktop sync and online search can retry pending uploads even when metadata coverage is current.
 
 Regular items, notes, and annotations get one vector each for nonempty input. Oversized text is truncated before embedding. Unchanged input reuses its vector when available. Attachments get one vector per SDT chunk. Each library adopts shared attachment embeddings on its own turn. A successful empty result needs no S3 file.
 

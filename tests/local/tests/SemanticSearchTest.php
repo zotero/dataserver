@@ -93,9 +93,13 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		return [$id,$hash];
 	}
 
+	private function discoveryPage($model, $since, $upper = null) {
+		return Zotero_ItemEmbeddings::getItemsToProcess($this->libraryID,$model,(object)[
+			'sinceVersion'=>$since,'upperVersion'=>$upper,'maxItems'=>100,'scanLimit'=>100,'regularItems'=>true,'maxResponseBytes'=>4194304]);
+	}
+
 	private function finishPass($model, $since = 0, $candidates = [], $cache = null) {
-		$page = Zotero_ItemEmbeddings::getItemsToProcess($this->libraryID,$model,(object)[
-			'sinceVersion'=>$since,'maxItems'=>100,'scanLimit'=>100,'regularItems'=>true,'maxResponseBytes'=>4194304]);
+		$page = $this->discoveryPage($model,$since);
 		$this->assertNull($page['nextCursor']);
 		$coverage = (object)['sinceVersion'=>$page['sinceVersion'],
 			'upperVersion'=>$page['upperVersion'],'itemIDs'=>array_column(array_column($page['items'],'position'),1),'final'=>true];
@@ -245,18 +249,34 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$backend::$reply = ['state'=>'available','candidates'=>[$this->hit($batch['items'][0])]];
 		$search = fn() => $backend::search($library,'solar',10);
 		$this->assertTrue($this->finishPass(1));
+		// Keep the search throttle clear until the upload needs a generation hint.
+		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = [];
 		$this->assertTrue($search()['partial']);
 		$this->page(['acknowledgement'=>$batch['acknowledgement']]);
 		$this->assertFalse($search()['partial']);
+		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
 
 		[$id,$hash] = $this->addLateUpload([1]);
+		$this->assertSame(3,$this->discoveryPage(1,0,11)['scanned']);
 		// Even after the empty (10,11] metadata range is confirmed, the upload still needs processing.
 		$this->assertTrue($this->finishPass(1,10));
+		$this->assertSame(0,$this->discoveryPage(1,0,11)['scanned']);
 		$this->assertFalse($this->finishPass(1));
 		$upload = Zotero_ItemEmbeddings::getItemsToProcess($library,1,(object)['pendingAttachments'=>true,'limit'=>1]);
 		$this->assertSame(['items'=>[['itemID'=>(string)$id,'itemKey'=>'FILE2345']]],$upload);
 		$refresh = Zotero_SemanticSearch::indexing($library,(object)['refresh'=>(object)['itemKeys'=>['FILE2345']]]);
 		$this->assertSame([], $refresh['items']);
+		$hints = [];
+		Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = TEST_INDEXING_QUEUE_URL;
+		setTestAWSSDK($this->mockQueue(function ($command) use (&$hints) {
+			if ($command['QueueUrl'] === Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL) throw new RuntimeException('Indexing unavailable');
+			$hints[] = json_decode($command['MessageBody'],true);
+		}));
+		$result = $search();
+		$this->assertSame([['libraryID'=>$library,'modelVersion'=>1,'sinceVersion'=>11,'upperVersion'=>11]],$hints);
+		$this->assertSame(['partial'=>true,'items'=>[
+			['itemKey'=>$batch['items'][0]['itemKey']]
+		]], $result);
 
 		Zotero_ItemEmbeddings::importItems($library,1,[(object)['itemKey'=>'FILE2345','sourceHash'=>$hash,'itemVersion'=>5,'failureCode'=>1]]);
 		$this->assertTrue($this->finishPass(1));
@@ -270,6 +290,33 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->expectException(HTTPException::class);
 		$this->expectExceptionCode(503);
 		$search();
+	}
+
+	public function testResumingSearchQueuesOneCatchUpAndOneUpgrade() {
+		$library = $this->libraryID;
+		$this->enroll();
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=9,generationPriority=1,
+			indexLastDemand=NOW()-INTERVAL 100 DAY WHERE libraryID=? AND indexSelected=1',$library,$this->shard);
+		// Desktop already has partial coverage on the upgrade model.
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=8 WHERE libraryID=? AND modelVersion=2',$library,$this->shard);
+		$this->offer(2);
+		Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = TEST_INDEXING_QUEUE_URL;
+		$generation = [];
+		$indexing = 0;
+		setTestAWSSDK($this->mockQueue(function ($command) use (&$generation,&$indexing) {
+			if ($command['QueueUrl'] === Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL) {
+				$indexing++;
+				return;
+			}
+			$generation[] = json_decode($command['MessageBody'],true);
+		}));
+		$this->assertTrue(ReadySemanticSearch::search($library,'solar',5,[])['partial']);
+		$rows = Zotero_LibraryEmbeddingModels::rows($library,$this->shard);
+		$this->assertSame(2,$indexing);
+		$this->assertSame([
+			['libraryID'=>$library,'modelVersion'=>2,'sinceVersion'=>0,'upperVersion'=>10,'indexCacheID'=>$rows[2]['indexCacheID']],
+			['libraryID'=>$library,'modelVersion'=>1,'sinceVersion'=>9,'upperVersion'=>10]
+		],$generation);
 	}
 
 	public function testCoveredDesktopAndSearchReactivationSkipGeneration() {
@@ -301,6 +348,57 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 			], $sends);
 		}
 		finally { setTestAWSSDK($aws); }
+	}
+
+	public function testUpgradeWaitsForAnUploadPendingOnTheNewModel() {
+		$library = $this->libraryID;
+		$this->enroll();
+		$this->assertTrue($this->finishPass(1));
+		$this->assertTrue($this->finishPass(2,0,array_map(fn($key) => (object)[
+			'itemKey'=>$key,'itemVersion'=>10,'inputHash'=>hash('sha256','fixture text'),'vector'=>[1,0,0]
+		],['ABCD2345','WXYZ2345'])));
+
+		// Both models cover version 11, but only model 1 has processed the late PDF.
+		[,$hash] = $this->addLateUpload([1,2]);
+		$this->assertTrue($this->finishPass(1,10));
+		$this->assertTrue($this->finishPass(2,10));
+		$file = (object)['itemKey'=>'FILE2345','sourceHash'=>$hash];
+		$rows = fn() => Zotero_LibraryEmbeddingModels::rows($library,$this->shard);
+		$index = function ($model) use ($library) {
+			$request = (object)['modelVersion'=>$model,'limit'=>25,'maxResponseBytes'=>4194304];
+			$page = ReadySemanticSearch::indexing($library,$request);
+			$request->acknowledgement = $page['acknowledgement'];
+			ReadySemanticSearch::indexing($library,$request);
+			return array_column($page['items'],'itemKey');
+		};
+		Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = TEST_INDEXING_QUEUE_URL;
+		try {
+			Zotero_DB::query("INSERT INTO sdtFiles (sourceHash,packVersion,schemaVersion,processorType,processorVersion,size) VALUES (?,1,'1.2.0',1,15,14)",$hash);
+			Zotero_AttachmentEmbeddings::register((object)['sourceHash'=>$hash,'modelVersion'=>1,'bytes'=>77]);
+			Zotero_ItemEmbeddings::importItems($library,1,[$file]);
+			$this->assertContains('FILE2345',$index(1));
+
+			setTestAWSSDK($this->mockQueue(function ($command) use (&$job) {
+				$job = json_decode($command['MessageBody']);
+			}));
+			$this->offer(2);
+			$this->assertSame(1,$this->enroll());
+			$this->assertNotContains('FILE2345',$index(2));
+			$this->assertEquals(1,$rows()[1]['indexSelected']);
+			$this->assertNull($rows()[2]['indexTargetVersion']);
+			$this->assertSame($rows()[2]['indexCacheID'],$job->indexCacheID);
+			$page = $this->discoveryPage(2,$job->sinceVersion,$job->upperVersion);
+			$this->assertSame(['FILE2345'],array_column($page['items'],'itemKey'));
+
+			Zotero_AttachmentEmbeddings::register((object)['sourceHash'=>$hash,'modelVersion'=>2,'bytes'=>77]);
+			$this->assertTrue($this->finishPass(2,$job->sinceVersion,[$file],$job->indexCacheID));
+			$this->assertContains('FILE2345',$index(2));
+			$this->assertEquals(1,$rows()[2]['indexSelected']);
+		}
+		finally {
+			Zotero_DB::query('DELETE FROM attachmentEmbeddings WHERE sourceHash=?',$hash);
+			Zotero_DB::query('DELETE FROM sdtFiles WHERE sourceHash=?',$hash);
+		}
 	}
 
 	public function testFailedSearchActivationPreservesDemandAndRetainedHits() {
@@ -533,7 +631,11 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 			WHERE libraryID=? AND modelVersion=2',[Z_CONFIG::$EMBEDDING_SQL_RETENTION_SECONDS + 1,$library],$this->shard);
 		$rows = Zotero_LibraryEmbeddingModels::rows($library,$this->shard);
 		$this->assertSame([2,1], Zotero_LibraryEmbeddingModels::advertisedVersions($rows));
+		setTestAWSSDK($this->mockQueue(function ($command) use (&$job) {
+			$job = json_decode($command['MessageBody']);
+		}));
 		$this->assertSame(1, $this->enroll());
+		$this->assertSame(10,$job->upperVersion);
 	}
 
 	public function testSearchReassignsAnOrphanedUpgradeAndQueuesTheNextModelBelowIt() {

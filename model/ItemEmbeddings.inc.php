@@ -302,8 +302,9 @@ class Zotero_ItemEmbeddings {
 		Zotero_DB::query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',false,$shard);
 		Zotero_DB::beginTransaction();
 		try {
-			$state = Zotero_DB::rowQuery('SELECT L.version,M.coveredLibraryVersion FROM shardLibraries L
-				JOIN libraryEmbeddingModels M USING (libraryID) WHERE L.libraryID=? AND M.modelVersion=?', [$libraryID,$model],$shard);
+			$state = Zotero_DB::rowQuery('SELECT L.version,M.coveredLibraryVersion,
+				(M.indexCacheID IS NOT NULL AND M.indexSelected IS NULL AND M.indexTargetVersion IS NULL) AS preparing
+				FROM shardLibraries L JOIN libraryEmbeddingModels M USING (libraryID) WHERE L.libraryID=? AND M.modelVersion=?', [$libraryID,$model],$shard);
 			if (!$state) {
 				Zotero_DB::commit();
 				return ['status'=>'discarded'];
@@ -317,8 +318,16 @@ class Zotero_ItemEmbeddings {
 			// A continuation keeps its original range.
 			// Edits during the first backfill keep their own ranges.
 			// If that first scan was never queued, adding an item at version 101 leaves versions 1–100 unscanned.
-			if (!$after && $since > 0 && $state['coveredLibraryVersion'] !== null) {
-				$since = min($upper,(int)$state['coveredLibraryVersion']);
+			if (!$after && $state['coveredLibraryVersion'] !== null) {
+				$covered = (int)$state['coveredLibraryVersion'];
+				if ($since > 0) {
+					$since = min($upper,$covered);
+				}
+				// Leave open-ended rescans alone. Search preparation must also find
+				// late uploads before fixing the new index's target.
+				elseif (isset($body->upperVersion) && $covered >= $upper && !$state['preparing']) {
+					$since = $upper;
+				}
 			}
 			$sql = 'SELECT I.itemID,I.libraryID,I.`key`,I.itemTypeID,I.version FROM items I '
 				. 'WHERE I.libraryID=? AND I.version>? AND I.version<=?';
