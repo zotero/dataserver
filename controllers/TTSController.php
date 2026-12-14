@@ -82,6 +82,9 @@ class TTSController extends ApiController {
 		if (!empty($this->userID)) {
 			header("Zotero-TTS-Standard-Credits-Remaining: {$standardUsage['monthlyRemaining']}");
 			header("Zotero-TTS-Premium-Credits-Remaining: {$premiumUsage['monthlyRemaining']}");
+			if ($this->shouldResumePremium($this->userID)) {
+				header("Zotero-TTS-Resume-Premium: 1");
+			}
 		}
 
 		if (!empty($this->userID) && in_array($this->userID, Z_CONFIG::$TTS_DEV_USERS)) {
@@ -495,15 +498,31 @@ class TTSController extends ApiController {
 		$standardUsage = $this->getCreditsRemaining($this->userID, 'standard');
 		$premiumUsage = $this->getCreditsRemaining($this->userID, 'premium');
 
-		header("Content-Type: application/json");
-		echo json_encode([
+		$json = [
 			'standardCreditsRemaining' => $standardUsage['monthlyRemaining'],
 			'premiumCreditsRemaining' => $premiumUsage['monthlyRemaining'],
 			// Plan the TTS limits are based on: free, personal, lab, or institutional.
 			// Users covered by an institution are reported as institutional/lab even if
 			// they also have a personal subscription.
 			'plan' => $premiumUsage['subType'],
-		]);
+		];
+		if ($this->shouldResumePremium($this->userID)) {
+			$json['resumePremium'] = true;
+		}
+		
+		header("Content-Type: application/json");
+		echo json_encode($json);
+	}
+	
+	
+	/**
+	 * Whether the reader should switch the user back to Premium voices once
+	 * Premium voice time is available again
+	 *
+	 * True for paid plans
+	 */
+	private function shouldResumePremium(int $userID): bool {
+		return $this->getTTSCreditLimits($userID)['subType'] !== 'free';
 	}
 
 

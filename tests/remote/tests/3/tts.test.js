@@ -112,6 +112,55 @@ describe('TTS', function () {
 		});
 	});
 
+	describe('Resume Premium', function () {
+		function setStorage(userID, quota, expiration) {
+			return API.post(
+				`users/${userID}/storageadmin`,
+				`quota=${quota}&expiration=${expiration}`,
+				['Content-Type: application/x-www-form-urlencoded'],
+				{
+					username: config.get('rootUsername'),
+					password: config.get('rootPassword')
+				}
+			);
+		}
+		
+		async function getCredits() {
+			let response = await API.get('tts/credits');
+			assert200(response);
+			return JSON.parse(response.getBody());
+		}
+		
+		it('should resume Premium for a personal plan', async function () {
+			let expiration = Math.floor(Date.now() / 1000) + 86400 * 365;
+			assert200(await setStorage(config.get('userID'), 2000, expiration));
+			try {
+				let response = await API.get('tts/voices');
+				assert200(response);
+				assert.equal(response.getHeader('Zotero-TTS-Resume-Premium'), '1');
+				// The voice list stays keyed only by tier
+				assert.sameMembers(Object.keys(JSON.parse(response.getBody())), ['standard', 'premium']);
+				
+				let json = await getCredits();
+				assert.equal(json.plan, 'personal');
+				assert.isTrue(json.resumePremium);
+			}
+			finally {
+				assert200(await setStorage(config.get('userID'), 0, 0));
+			}
+		});
+		
+		it("shouldn't resume Premium for a free plan", async function () {
+			let response = await API.get('tts/voices');
+			assert200(response);
+			assert.isNull(response.getHeader('Zotero-TTS-Resume-Premium'));
+			
+			let json = await getCredits();
+			assert.equal(json.plan, 'free');
+			assert.notProperty(json, 'resumePremium');
+		});
+	});
+	
 	describe('/speak -- basics', function () {
 		it('should synthesize and return 302 with Location header', async function () {
 			let voice = voices['en-US'][0];
