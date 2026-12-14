@@ -1816,6 +1816,50 @@ describe('File', function () {
 		assert404(response);
 	});
 
+	it('should detach only the changed attachment when a file is shared', async function () {
+		let userID = config.get('userID');
+		let fileContents = getRandomUnicodeString();
+		let hash = crypto.createHash('md5').update(fileContents).digest('hex');
+		let fileParams = implodeParams({
+			md5: hash,
+			filename: 'shared.txt',
+			mtime: Date.now(),
+			filesize: Buffer.byteLength(fileContents)
+		});
+		let uploadHeaders = ['Content-Type: application/x-www-form-urlencoded', 'If-None-Match: *'];
+		let itemKey = await API.createAttachmentItem('imported_file', {}, false, 'key');
+		let filePath = `items/${itemKey}/file`;
+
+		let response = await API.userPost(userID, filePath, fileParams, uploadHeaders);
+		assert200(response);
+		let upload = API.getJSONFromResponse(response);
+		toDelete.push(hash);
+		response = await HTTP.post(
+			upload.url, upload.prefix + fileContents + upload.suffix, [`Content-Type: ${upload.contentType}`]
+		);
+		assert201(response);
+		response = await API.userPost(userID, filePath, `upload=${upload.uploadKey}`, uploadHeaders);
+		assert204(response);
+		let version = response.getHeader('Last-Modified-Version');
+
+		// Both attachments need the same hash and filename to share one storage file.
+		let otherKey = await API.createAttachmentItem('imported_file', {}, false, 'key');
+		let otherFilePath = `items/${otherKey}/file`;
+		response = await API.userPost(userID, otherFilePath, fileParams, uploadHeaders);
+		assert200(response);
+		assert.equal(API.getJSONFromResponse(response).exists, 1);
+
+		response = await API.userPatch(
+			userID,
+			`items/${itemKey}`,
+			JSON.stringify({ md5: crypto.randomBytes(16).toString('hex') }),
+			['Content-Type: application/json', `If-Unmodified-Since-Version: ${version}`]
+		);
+		assert204(response);
+		assert404(await API.userGet(userID, filePath));
+		assert302(await API.userGet(userID, otherFilePath));
+	});
+
 	// PHP: test_updating_compressed_attachment_hash_should_clear_associated_storage_file
 	it('should clear storage file when updating compressed attachment hash', async function () {
 		// Create initial file
