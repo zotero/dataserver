@@ -687,7 +687,14 @@ class Zotero_Storage {
 		self::addFileLibraryReference($storageFileID, $item->libraryID);
 		self::updateLastAdded($storageFileID);
 
+		// Lock on the first shard read even if the original version is cached.
+		// An earlier snapshot can miss a concurrent replacement or pending upload.
+		if ($item->isImportedAttachment()
+				&& Zotero_Libraries::getVersion($item->libraryID, forUpdate: true) === false) {
+			throw new HTTPException('Library not on expected shard', 503);
+		}
 		Zotero_Libraries::updateVersionAndTimestamp($item->libraryID);
+		$byItemVersion = Zotero_ItemEmbeddings::invalidateForUpload($item, $storageFileID, $info, $shardID);
 		
 		// 4.0 client doesn't set filename for ZIP files
 		if (!$info->zip || !empty($info->itemFilename)) {
@@ -706,13 +713,6 @@ class Zotero_Storage {
 		}
 		$item->save();
 		
-		// Invalidate this item's published binding in the same transaction as the rebind.
-		// The shared file may still be published by other items or libraries.
-		$sql = "DELETE E FROM itemAttachmentEmbeddings E JOIN storageFileItems F USING (itemID)
-				WHERE E.itemID=? AND (F.storageFileID<>? OR F.size<>?)";
-		if (Zotero_DB::query($sql, [$item->id, $storageFileID, $info->size], $shardID)) {
-			Zotero_SemanticSearch::queueRefresh($item->libraryID, [$item->key]);
-		}
 		// Note: We set the size on the shard so that usage queries are instantaneous
 		$sql = "INSERT INTO storageFileItems (storageFileID, itemID, mtime, size) VALUES (?,?,?,?) AS new
 				ON DUPLICATE KEY UPDATE storageFileID=new.storageFileID, mtime=new.mtime, size=new.size";
@@ -726,9 +726,11 @@ class Zotero_Storage {
 			],
 			Zotero_Shards::getByLibraryID($item->libraryID)
 		);
+		$wakeups = Zotero_LibraryEmbeddingModels::registerUpload($item, $shardID, $byItemVersion);
 		self::clearUserUsage(Zotero_Libraries::getOwner($item->libraryID));
 
 		Zotero_DB::commit();
+		return $wakeups;
 	}
 	
 	

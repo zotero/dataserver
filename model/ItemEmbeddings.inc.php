@@ -103,7 +103,7 @@ class Zotero_ItemEmbeddings {
 				. 'FROM itemAttachmentEmbeddings E JOIN items I ON I.itemID=E.itemID AND I.libraryID=E.libraryID '
 				. 'JOIN itemAttachments A ON A.itemID=I.itemID JOIN storageFileItems F ON F.itemID=I.itemID '
 				. 'LEFT JOIN itemTopLevel T ON T.itemID=I.itemID '
-				. 'WHERE E.libraryID=? AND E.modelVersion=? AND I.itemTypeID=' . Zotero_ItemTypes::getID('attachment')
+				. 'WHERE E.libraryID=? AND E.modelVersion=? AND E.embeddingsVersion IS NOT NULL AND I.itemTypeID=' . Zotero_ItemTypes::getID('attachment')
 				. " AND A.linkMode IN ('IMPORTED_FILE','IMPORTED_URL') ";
 		}
 		return Zotero_DB::query($sql . $where, array_merge([$libraryID, $modelVersion], $args), $shard) ?: [];
@@ -235,13 +235,33 @@ class Zotero_ItemEmbeddings {
 
 	// Validate both parts of a combined request before its import can commit.
 	public static function validateDiscoveryRequest($body) {
-		if (!is_object($body) || array_diff(array_keys((array)$body),
-				['sinceVersion','upperVersion','after','itemKeys','maxItems','scanLimit','regularItems','maxResponseBytes'])
+		if (!is_object($body)) throw new HTTPException('Invalid discovery request',400);
+		$pending = property_exists($body,'pendingAttachments');
+		if ((!$pending || property_exists($body,'maxResponseBytes'))
+				&& (!is_int($body->maxResponseBytes ?? null) || $body->maxResponseBytes < 1024 || $body->maxResponseBytes > 67108864)) {
+			throw new HTTPException('Invalid discovery request',400);
+		}
+		if ($pending) {
+			if ($body->pendingAttachments !== true || array_diff(array_keys((array)$body),
+					['pendingAttachments','limit','afterItemID','maxResponseBytes'])
+					|| !is_int($body->limit ?? null) || $body->limit < 1 || $body->limit > self::MAX_ITEMS) {
+				throw new HTTPException('Invalid pending attachment request',400);
+			}
+			if (property_exists($body,'afterItemID')) {
+				$id = $body->afterItemID;
+				if (!is_string($id) || !preg_match('/^[1-9][0-9]{0,19}$/D',$id)
+						|| (strlen($id) === 20 && strcmp($id,'18446744073709551615') > 0)) {
+					throw new HTTPException('Invalid pending attachment position',400);
+				}
+			}
+			return;
+		}
+		if (array_diff(array_keys((array)$body),
+				['sinceVersion','upperVersion','after','maxItems','scanLimit','regularItems','maxResponseBytes'])
+				|| !is_int($body->scanLimit ?? null) || $body->scanLimit < 1 || $body->scanLimit > 1000
 				|| !is_int($body->sinceVersion ?? null) || $body->sinceVersion < 0 || $body->sinceVersion > 4294967295
 				|| !is_int($body->maxItems ?? null) || $body->maxItems < 1 || $body->maxItems > self::MAX_ITEMS
-				|| !is_int($body->scanLimit ?? null) || $body->scanLimit < 1 || $body->scanLimit > 1000
-				|| !is_bool($body->regularItems ?? null)
-				|| !is_int($body->maxResponseBytes ?? null) || $body->maxResponseBytes < 1024 || $body->maxResponseBytes > 67108864) {
+				|| !is_bool($body->regularItems ?? null)) {
 			throw new HTTPException('Invalid discovery request',400);
 		}
 		$upper = $body->upperVersion ?? 4294967295;
@@ -251,20 +271,33 @@ class Zotero_ItemEmbeddings {
 				|| $after[0] > $upper || !is_string($after[1]) || !preg_match('/^[1-9][0-9]{0,19}$/D',$after[1]))) {
 			throw new HTTPException('Invalid source position',400);
 		}
-		if (property_exists($body,'itemKeys')) {
-			if ($body->sinceVersion !== 0 || !is_array($body->itemKeys) || !$body->itemKeys || count($body->itemKeys) > 100) throw new HTTPException('Invalid targeted inputs',400);
-			foreach ($body->itemKeys as $key) {
-				if (!is_string($key) || !Zotero_ID::isValidKey($key)) throw new HTTPException('Invalid targeted input key',400);
-			}
+	}
+
+	// Publishing removes rows from the pending set. Read from the start each time so
+	// uploads of older items are picked up too. After a service failure, skip past the
+	// failed item for this pass only. Redelivery starts again without afterItemID.
+	private static function pendingAttachments($libraryID, $model, $body, $shard) {
+		$limit = $body->limit;
+		if (isset($body->maxResponseBytes)) {
+			// A 20-digit ID and an eight-character key fit in 64 bytes of JSON.
+			$limit = min($limit, intdiv($body->maxResponseBytes - 128, 64));
 		}
+		// Start with the pending range. Otherwise MySQL can scan the whole library after a skipped item.
+		$rows = Zotero_DB::query('SELECT CAST(E.itemID AS CHAR) AS itemID,I.`key` AS itemKey
+			FROM itemAttachmentEmbeddings E FORCE INDEX (libraryModelVersion)
+			STRAIGHT_JOIN items I ON I.itemID=E.itemID AND I.libraryID=E.libraryID
+			WHERE E.libraryID=? AND E.modelVersion=? AND E.embeddingsVersion IS NULL AND E.itemID>CAST(? AS UNSIGNED)
+			ORDER BY E.itemID LIMIT ' . $limit,[$libraryID,$model,$body->afterItemID ?? '0'],$shard);
+		return ['items'=>$rows ?: []];
 	}
 
 	// Read the validated range in one snapshot, after any accompanying import has committed.
 	public static function getItemsToProcess($libraryID, $model, $body) {
 		$shard = Zotero_LibraryEmbeddingModels::getProcessingShard($libraryID,$model);
 		if ($shard === null) return ['status'=>'discarded'];
-		$maxBytes = $body->maxResponseBytes;
 		if (Zotero_DB::transactionInProgress() || Zotero_DB::isReadSnapshotActive()) throw new LogicException('Discovery owns its snapshot');
+		if (isset($body->pendingAttachments)) return self::pendingAttachments($libraryID,$model,$body,$shard);
+		$maxBytes = $body->maxResponseBytes;
 		// Source versions and item JSON loaded later must describe the same database snapshot.
 		Zotero_DB::query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',false,$shard);
 		Zotero_DB::beginTransaction();
@@ -284,24 +317,19 @@ class Zotero_ItemEmbeddings {
 			// A continuation keeps its original range.
 			// Edits during the first backfill keep their own ranges.
 			// If that first scan was never queued, adding an item at version 101 leaves versions 1–100 unscanned.
-			if (!$after && !isset($body->itemKeys)) {
-				if ($since > 0 && $state['coveredLibraryVersion'] !== null) $since = min($upper,(int)$state['coveredLibraryVersion']);
+			if (!$after && $since > 0 && $state['coveredLibraryVersion'] !== null) {
+				$since = min($upper,(int)$state['coveredLibraryVersion']);
 			}
 			$sql = 'SELECT I.itemID,I.libraryID,I.`key`,I.itemTypeID,I.version FROM items I '
 				. 'WHERE I.libraryID=? AND I.version>? AND I.version<=?';
 			$args = [$libraryID,$since,$upper];
-			// Uploads can change the stored file without changing items.version; their hints target keys directly.
-			if (isset($body->itemKeys)) {
-				$sql .= ' AND I.`key` IN (' . implode(',',array_fill(0,count($body->itemKeys),'?')) . ')';
-				array_push($args,...$body->itemKeys);
-			}
 			if ($after !== null) {
 				$sql .= ' AND (I.version>? OR (I.version=? AND I.itemID>?))';
 				array_push($args,$after[0],$after[0],$after[1]);
 			}
 			// Limit the source page before joining its one-to-one bindings; eligibility must not change scan progress.
 			$sql = 'SELECT I.*,E.checkedItemVersion,E.embeddingsVersion,HEX(E.inputHash) AS inputHash,'
-				. 'F.itemID AS storedAttachment,AE.itemID AS published,AE.failureCode FROM ('
+				. 'F.itemID AS storedAttachment,AE.embeddingsVersion AS published,AE.failureCode FROM ('
 				. $sql . ' ORDER BY I.version,I.itemID LIMIT ' . ($body->scanLimit+1) . ') I '
 				. 'LEFT JOIN itemEmbeddings E ON E.itemID=I.itemID AND E.modelVersion=? '
 				. "LEFT JOIN itemAttachments A ON A.itemID=I.itemID AND A.linkMode IN ('IMPORTED_FILE','IMPORTED_URL') "
@@ -315,7 +343,7 @@ class Zotero_ItemEmbeddings {
 			$items = [];
 			$bytes = 512; // Reserve response fields and the continuation cursor.
 			$scanned = 0;
-			$canConfirm = !isset($body->itemKeys) && $since <= (int)$state['coveredLibraryVersion'];
+			$canConfirm = $since <= (int)$state['coveredLibraryVersion'];
 			$regular = 0; // maxItems limits full item JSON; attachment jobs carry keys only.
 			$last = null;
 			foreach ($rows as $row) {
@@ -496,7 +524,7 @@ class Zotero_ItemEmbeddings {
 	}
 
 	// PHP checks this page's IDs. The worker carries earlier confirmations so only a completed,
-	// contiguous pass advances coverage. Keyed uploads cannot advance it.
+	// contiguous metadata pass advances coverage. Pending uploads are independent.
 	// After SQL purge or restore, discard old continuations and restart discovery from zero.
 	private static function confirmPage($libraryID, $model, $page, $publication, $shard, $attachmentType) {
 		if (!is_object($page) || array_diff(array_keys((array)$page),['sinceVersion','upperVersion','itemIDs','final','indexCacheID'])
@@ -521,7 +549,7 @@ class Zotero_ItemEmbeddings {
 				LEFT JOIN storageFileItems F ON F.itemID=A.itemID
 				LEFT JOIN itemAttachmentEmbeddings B ON B.itemID=I.itemID AND B.modelVersion=?
 				WHERE I.libraryID=? AND I.version<=? AND I.itemID IN ($ids)
-				  AND ((I.itemTypeID<>? AND E.checkedItemVersion IS NULL) OR (F.itemID IS NOT NULL AND B.itemID IS NULL)) LIMIT 1",
+				  AND ((I.itemTypeID<>? AND E.checkedItemVersion IS NULL) OR (F.itemID IS NOT NULL AND B.embeddingsVersion IS NULL)) LIMIT 1",
 				array_merge([$model,$model,$libraryID,$page->upperVersion],$page->itemIDs,[$attachmentType]),$shard);
 			if ($missing) return false;
 		}
@@ -534,6 +562,34 @@ class Zotero_ItemEmbeddings {
 				WHERE libraryID=? AND modelVersion=?',[Zotero_LibraryEmbeddingModels::LIVE,$page->upperVersion,$page->indexCacheID ?? null,$publication,$libraryID,$model],$shard);
 		}
 		return true;
+	}
+
+	// Called under the library lock, before the upload changes the attachment fields.
+	// Return true when the worker should discover the upload by item version.
+	public static function invalidateForUpload($item, $storageFileID, $info, $shardID) {
+		if (!$item->isImportedAttachment()) return false;
+
+		// Item::save() invalidates results on MIME changes and detaches replaced files.
+		// Both advance the item version. Reinserting a pending row after either delete
+		// can deadlock with an upload in another library holding the same index gap.
+		if (isset($info->contentType) && ($info->contentType ?: '') !== $item->attachmentMIMEType) return true;
+		if (($info->itemHash ?: $info->hash) !== $item->attachmentStorageHash) {
+			// First uploads have nothing to detach and can share a single wakeup.
+			return (bool)Zotero_DB::valueQuery('SELECT 1 FROM storageFileItems WHERE itemID=?', $item->id, $shardID);
+		}
+
+		// The stored file can change without changing the main file's hash (e.g., a ZIP).
+		// Delete only existing primary keys to avoid locking gaps between items.
+		$sql = "SELECT E.modelVersion FROM itemAttachmentEmbeddings E JOIN storageFileItems F USING (itemID)
+				WHERE E.itemID=? AND (F.storageFileID<>? OR F.size<>?)";
+		$modelVersions = Zotero_DB::columnQuery($sql, [$item->id, $storageFileID, $info->size], $shardID);
+		if ($modelVersions) {
+			$sql = "DELETE FROM itemAttachmentEmbeddings WHERE itemID=? AND modelVersion IN ("
+				. implode(',', array_fill(0, count($modelVersions), '?')) . ")";
+			Zotero_DB::query($sql, [$item->id, ...$modelVersions], $shardID);
+			Zotero_SemanticSearch::queueRefresh($item->libraryID, [$item->key]);
+		}
+		return false;
 	}
 
 	public static function invalidateForItemSave($item, $changes, $shardID) {

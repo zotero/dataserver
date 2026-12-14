@@ -101,9 +101,16 @@ class Zotero_LibraryEmbeddingModels {
 		return (int)$version;
 	}
 
-	public static function rows($libraryID, $shard, $locking = false) {
+	// Only demand and upload paths need this probe. Ordinary item edits need no attachment reads.
+	public static function pendingUploadsSQL() {
+		return 'EXISTS (SELECT 1 FROM itemAttachmentEmbeddings E WHERE E.libraryID=M.libraryID
+			AND E.modelVersion=M.modelVersion AND E.embeddingsVersion IS NULL)';
+	}
+
+	public static function rows($libraryID, $shard, $locking = false, $checkPending = false) {
 		self::validateDemandConfig();
 		$sql = 'SELECT M.modelVersion,UNIX_TIMESTAMP(M.clientLastDemand) AS clientDemand, '
+			. ($checkPending ? 'L.version AS head,' . self::pendingUploadsSQL() . ' AS hasPending,' : '')
 			. 'UNIX_TIMESTAMP(M.indexLastDemand) AS searchDemand,M.indexSelected,M.indexCacheID, '
 			. 'M.indexEmbeddingsVersion,M.indexTargetVersion,M.generationPriority,M.coveredLibraryVersion,(M.coveredLibraryVersion=L.version) AS covered,'
 			. '(UNIX_TIMESTAMP(M.clientLastDemand) > UNIX_TIMESTAMP() - ?) AS clientRetained FROM shardLibraries L LEFT JOIN libraryEmbeddingModels M USING (libraryID) '
@@ -183,7 +190,7 @@ class Zotero_LibraryEmbeddingModels {
 			Zotero_DB::beginTransaction();
 			$head = self::lockLibrary($libraryID,$shard);
 			// Read after locking the library. FOR SHARE can deadlock first registrations in other libraries.
-			$rows = self::rows($libraryID, $shard);
+			$rows = self::rows($libraryID, $shard, checkPending: true);
 			$row = $rows[$modelVersion] ?? null;
 			$priority = self::generationPriority($rows, $modelVersion);
 			if (!$row) {
@@ -204,10 +211,9 @@ class Zotero_LibraryEmbeddingModels {
 		finally {
 			Zotero_DB::readOnly($previous);
 		}
-		// Queue failure still permits delivery of published results. Coverage stays behind, so a
-		// later initial GET can retry within the same refresh interval.
+		// A missed upload hint must be recoverable even after metadata coverage catches up.
 		$covered = $row['coveredLibraryVersion'] ?? null;
-		if ($covered === null || (int)$covered < $head) {
+		if ($covered === null || (int)$covered < $head || $row['hasPending']) {
 			$since = (int)$covered;
 			self::sendProcessingHint($libraryID,$modelVersion,$priority,$since,$head,
 				deduplicationID: "desktop-$libraryID-$modelVersion-$since-$head");
@@ -239,12 +245,11 @@ class Zotero_LibraryEmbeddingModels {
 	}
 
 	// Returns 'queued', 'unavailable', or null when the work is no longer admitted.
-	public static function sendProcessingHint($libraryID, $modelVersion, $priority, $sinceVersion, $upperVersion = null, $itemKeys = null, $indexCacheID = null, $deduplicationID = null) {
+	public static function sendProcessingHint($libraryID, $modelVersion, $priority, $sinceVersion, $upperVersion = null, $indexCacheID = null, $deduplicationID = null) {
 		try {
 			if (Zotero_ItemEmbeddings::getProcessingTarget($modelVersion) === null) return null;
 			$body = ['libraryID'=>$libraryID,'modelVersion'=>$modelVersion,'sinceVersion'=>$sinceVersion];
 			if ($upperVersion !== null) $body['upperVersion'] = $upperVersion;
-			if ($itemKeys !== null) $body['itemKeys'] = $itemKeys;
 			if ($indexCacheID !== null) $body['indexCacheID'] = $indexCacheID;
 			self::validateQueueConfig();
 			$priority ??= self::assignMissingPriority($libraryID, $modelVersion);
@@ -258,29 +263,52 @@ class Zotero_LibraryEmbeddingModels {
 			return 'unavailable';
 		}
 	}
-	// A PDF uploaded today can belong to an attachment synced last year. Queue its key because
-	// a scan for newer item versions would miss it. The refresh interval covers coalesced GETs and
-	// may admit a slightly newer file. If the hint is lost, that file can wait for a fresh pass
-	// from zero. Ordinary edits never rescan old attachments to recover it.
-	public static function sourceChanged($libraryID, $sinceVersion, $upperVersion = null, $fileKey = null) {
+
+	// A file can arrive after its item version is covered. Record it with the storage
+	// binding, including for idle models, so resuming never requires a scan for old uploads.
+	public static function registerUpload($item, $shard, $byItemVersion) {
+		if (!$item->isImportedAttachment()) return [];
+		$libraryID = (int)$item->libraryID;
+		$sql = 'SELECT M.modelVersion,M.generationPriority,M.indexCacheID,M.indexSelected,
+			UNIX_TIMESTAMP(M.indexLastDemand) AS searchDemand,B.itemID,' . self::pendingUploadsSQL() . ' AS hasPending
+			FROM libraryEmbeddingModels M LEFT JOIN itemAttachmentEmbeddings B
+			ON B.itemID=? AND B.modelVersion=M.modelVersion WHERE M.libraryID=?';
+		$rows = Zotero_DB::query($sql, [$item->id,$libraryID], $shard) ?: [];
+		$records = $wakeups = [];
+		foreach ($rows as $row) {
+			$model = (int)$row['modelVersion'];
+			if ($row['itemID'] !== null) continue;
+			// During rollout this host may not know every model already in use on the shard.
+			if (!$byItemVersion) $records[] = [$item->id, $libraryID, $model];
+			// An earlier wakeup drains pending uploads but its version range ends before this edit.
+			if (($byItemVersion || !$row['hasPending']) && self::searchActive($rows, $row)) {
+				$wakeups[$model] = $row['generationPriority'];
+			}
+		}
+		if ($records) {
+			Zotero_DB::query('INSERT INTO itemAttachmentEmbeddings (itemID,libraryID,modelVersion) VALUES '
+				. implode(',',array_fill(0,count($records),'(?,?,?)')), array_merge(...$records), $shard);
+		}
+		return $wakeups;
+	}
+
+	// Send after the outer commit. An upload during backfill must not restart it from zero.
+	public static function notifyUpload($libraryID, $wakeups) {
+		if (!$wakeups || empty(Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS)) return;
+		$head = (int)Zotero_Libraries::getUpdatedVersion($libraryID);
+		foreach ($wakeups as $model => $priority) {
+			self::sendProcessingHint($libraryID, $model, $priority, $head-1, $head);
+		}
+	}
+
+	public static function sourceChanged($libraryID, $sinceVersion, $upperVersion = null) {
 		if (empty(Z_CONFIG::$EMBEDDING_MODELS) || empty(Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS)) return;
 		try {
 			$shard = Zotero_Shards::getByLibraryID($libraryID);
 			$rows = self::rows($libraryID,$shard);
-			if (!$rows) return;
-			if ($fileKey !== null) {
-				$file = Zotero_DB::rowQuery('SELECT version, UNIX_TIMESTAMP(serverDateModified) AS modified '
-					. 'FROM items WHERE libraryID=? AND `key`=?', [$libraryID,$fileKey], $shard);
-				if (!$file) return;
-				$upperVersion = (int)$file['version'];
-			}
 			foreach ($rows as $model => $row) {
-				if (!isset(Z_CONFIG::$EMBEDDING_MODELS[$model])) continue;
-				$lateUpload = $fileKey !== null && $row['clientRetained']
-					&& (($row['coveredLibraryVersion'] !== null && $upperVersion <= (int)$row['coveredLibraryVersion'])
-						|| $file['modified'] <= $row['clientDemand'] + Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS);
-				if ($lateUpload || self::searchActive($rows,$row)) {
-					self::sendProcessingHint($libraryID,$model,$row['generationPriority'],$sinceVersion,$upperVersion,$fileKey === null ? null : [$fileKey]);
+				if (self::searchActive($rows,$row)) {
+					self::sendProcessingHint($libraryID,$model,$row['generationPriority'],$sinceVersion,$upperVersion);
 				}
 			}
 		}

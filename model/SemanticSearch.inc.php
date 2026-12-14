@@ -408,7 +408,7 @@ class Zotero_SemanticSearch {
 				$sql = "SELECT I.`key` AS itemKey,E.modelVersion,E.embeddingsVersion AS publicationVersion FROM $table E "
 					. 'JOIN items I ON I.itemID=E.itemID AND I.libraryID=E.libraryID WHERE E.libraryID=? AND I.`key` IN ('
 					. implode(',', array_fill(0, count($request->itemKeys), '?')) . ')';
-				if ($table === 'itemAttachmentEmbeddings') $sql .= ' AND E.failureCode IS NULL';
+				if ($table === 'itemAttachmentEmbeddings') $sql .= ' AND E.embeddingsVersion IS NOT NULL AND E.failureCode IS NULL';
 				foreach (Zotero_DB::query($sql, array_merge([$libraryID], $request->itemKeys), $shard) ?: [] as $r) {
 					$items[] = ['itemKey' => $r['itemKey'], 'modelVersion' => (int) $r['modelVersion'],
 						'publicationVersion' => (int) $r['publicationVersion']];
@@ -556,7 +556,8 @@ class Zotero_SemanticSearch {
 			. 'AND NOT EXISTS (SELECT 1 FROM deletedItems D WHERE D.itemID=I.itemID '
 			. 'OR D.itemID=T.topLevelItemID OR D.itemID=AN.parentItemID) '
 			. 'AND (EXISTS (SELECT 1 FROM itemEmbeddings E WHERE E.itemID=I.itemID AND E.modelVersion=? AND E.vector IS NOT NULL) '
-			. 'OR EXISTS (SELECT 1 FROM itemAttachmentEmbeddings E WHERE E.itemID=I.itemID AND E.modelVersion=? AND E.failureCode IS NULL))';
+			. 'OR EXISTS (SELECT 1 FROM itemAttachmentEmbeddings E WHERE E.itemID=I.itemID AND E.modelVersion=?
+				AND E.embeddingsVersion IS NOT NULL AND E.failureCode IS NULL))';
 		$args = array_merge($collectionIDs, [$libraryID,$modelVersion,$modelVersion]);
 		if (!$includeNotes) $where .= ' AND I.itemTypeID<>' . Zotero_ItemTypes::getID('note');
 		if ($candidateKeys !== null) {
@@ -670,7 +671,7 @@ class Zotero_SemanticSearch {
 		if ($selection['cacheID'] === null) throw new HTTPException('Search cache is unavailable', 503);
 		self::requestIndexing($libraryID);
 		// Sample the serving model before retrieval. Generation coverage and ES visibility can
-		// lag independently. Return valid hits while partial. Late file uploads follow keyed hints.
+		// lag independently. Return valid hits while partial.
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
 		$partial = !self::cacheCaughtUp($libraryID,$version,$selection['cacheID'],$shard);
 		$itemKeys = $collectionIDs === null ? null : self::collectionItemKeys($libraryID, $collectionIDs, $version, null, $includeNotes);

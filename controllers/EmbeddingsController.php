@@ -102,8 +102,12 @@ class EmbeddingsController extends ApiController {
 		$finish = isset($body->endOfTurn);
 		$coverage = $import->coverage ?? null;
 		if (property_exists($body,'next')) {
-			if ($finish || ($coverage->final ?? false) === true) throw new HTTPException('Cannot request a page after completion',400);
 			Zotero_ItemEmbeddings::validateDiscoveryRequest($body->next);
+			// Only the final metadata page can hand off directly to the first batch of uploads.
+			$pending = isset($body->next->pendingAttachments);
+			if ($finish || ($coverage && (($coverage->final ?? false) !== $pending || isset($body->next->afterItemID)))) {
+				throw new HTTPException('Cannot request a page after completion',400);
+			}
 		}
 		Zotero_ItemEmbeddings::validateModelConfig();
 		Zotero_ItemEmbeddings::getProcessingTarget($model); // Even a bare turn close needs a valid model number.
@@ -119,8 +123,8 @@ class EmbeddingsController extends ApiController {
 		if (isset($body->next)) {
 			$page = Zotero_ItemEmbeddings::getItemsToProcess($libraryID,$model,$body->next);
 			$reply->next = $page;
-			// No import follows an empty terminal page that cannot certify coverage.
-			$finish = isset($page['items']) && !$page['items'] && $page['nextCursor'] === null && !$page['canConfirm'];
+			// An empty upload batch ends this turn. Skipped failures still need redelivery.
+			$finish = $pending && ($page['items'] ?? null) === [];
 		}
 		// A turn can end at its time limit with pages still to go. Coverage advances separately.
 		if ($finish) Zotero_SemanticSearch::finishProcessingTurn($libraryID,$model);

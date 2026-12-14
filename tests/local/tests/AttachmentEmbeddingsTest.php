@@ -290,48 +290,193 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		}
 	}
 
-	public function testLateUploadTargetsOnlyTheRequestedAttachmentAndModels() {
+	private function upload($itemID, $commit = true) {
+		$lib = $this->libraries[0];
+		$item = Zotero_Items::get($lib,$itemID);
+		$info = new Zotero_StorageFileInfo();
+		$info->hash = $this->sourceHash;
+		$info->filename = 'fixture.pdf';
+		$info->size = strlen('attachment fixture ' . $lib);
+		$info->mtime = 1700000000000;
+		// ItemsController loads the link mode before the upload transaction.
+		$this->assertTrue($item->isStoredFileAttachment());
+		Zotero_DB::beginTransaction();
+		$wakeups = Zotero_Storage::updateFileItemInfo($item,$this->fileID,$info);
+		if (!$commit) {
+			Zotero_DB::rollback();
+			return;
+		}
+		Zotero_DB::commit();
+		Zotero_LibraryEmbeddingModels::notifyUpload($lib,$wakeups);
+	}
+
+	private function pending($limit = 100, $afterItemID = null) {
+		$body = (object)['pendingAttachments'=>true,'limit'=>$limit];
+		if ($afterItemID !== null) $body->afterItemID = $afterItemID;
+		Zotero_ItemEmbeddings::validateDiscoveryRequest($body);
+		return Zotero_ItemEmbeddings::getItemsToProcess($this->libraries[0],1,$body)['items'];
+	}
+
+	public function testLateUploadSurvivesInactivityAndMissedGenerationHint() {
 		$lib = $this->libraries[0];
 		$id = $this->items[0];
-		$shard = $this->shard;
-		$binding = Zotero_DB::rowQuery('SELECT * FROM storageFileItems WHERE itemID=?',$id,$shard);
-		Zotero_DB::query('DELETE FROM storageFileItems WHERE itemID=?',$id,$shard);
-		// Model 1 has passed this metadata without finding bytes. Model 2 has older desktop demand.
-		$page = Zotero_ItemEmbeddings::getItemsToProcess($lib,1,(object)['sinceVersion'=>0,'upperVersion'=>1,
-			'scanLimit'=>1,'maxItems'=>1,'regularItems'=>true,'maxResponseBytes'=>4096]);
-		$this->assertSame([], $page['items']);
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NOW()-INTERVAL 2 DAY WHERE libraryID=?',$lib,$shard);
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority) '
-			. 'SELECT libraryID,2,clientLastDemand-INTERVAL 1 SECOND,3 FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
-		Zotero_DB::query('UPDATE items I JOIN libraryEmbeddingModels M ON M.libraryID=I.libraryID AND M.modelVersion=1 '
-			. 'SET I.serverDateModified=M.clientLastDemand + INTERVAL ? SECOND WHERE I.itemID=?',
-			[Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS,$id],$shard);
-		Zotero_DB::query('INSERT INTO storageFileItems (storageFileID,itemID,mtime,size) VALUES (?,?,?,?)',
-			[$this->fileID,$id,$binding['mtime'],$binding['size']],$shard);
-		$notify = fn() => Zotero_LibraryEmbeddingModels::sourceChanged($lib,0,fileKey:'ABCD2345');
-		$this->mock->append(new \Aws\Result(['MessageId'=>'in-flight']), new \Aws\Result(['MessageId'=>'covered']));
-		// A retained row from before queue routing can receive an upload before desktop renews demand.
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=NULL WHERE libraryID=? AND modelVersion=1',$lib,$shard);
-		$clock = Zotero_DB::valueQuery('SELECT clientLastDemand FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
-		$notify();
-		$row = Zotero_DB::rowQuery('SELECT clientLastDemand,generationPriority FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=1',$lib,$shard);
-		$this->assertSame($clock, $row['clientLastDemand']);
-		$this->assertEquals(2, $row['generationPriority']);
-		$hint = json_decode($this->mock->getLastCommand()['MessageBody'],true);
-		$this->assertSame(TEST_BACKFILL_QUEUE_URL, $this->mock->getLastCommand()['QueueUrl']);
-		$this->assertSame(['libraryID'=>$lib,'modelVersion'=>1,'sinceVersion'=>0,'upperVersion'=>1,'itemKeys'=>['ABCD2345']],$hint);
-		$this->assertCount(1,$this->mock);
-		$targeted = (object)['sinceVersion'=>$hint['sinceVersion'],'upperVersion'=>$hint['upperVersion'],
-			'itemKeys'=>$hint['itemKeys'],'scanLimit'=>1,'maxItems'=>1,'regularItems'=>true,'maxResponseBytes'=>4096];
-		$page = Zotero_ItemEmbeddings::getItemsToProcess($lib,1,$targeted);
-		$this->assertSame(['ABCD2345'],array_column($page['items'],'itemKey'));
-		$this->assertFalse($page['canConfirm']);
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=1,generationPriority=1 WHERE libraryID=? AND modelVersion=2',$lib,$shard);
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=? AND modelVersion=1',$lib,$shard);
-		$notify();
-		$this->assertSame(2,json_decode($this->mock->getLastCommand()['MessageBody'])->modelVersion);
-		$this->assertSame(TEST_LIVE_QUEUE_URL, $this->mock->getLastCommand()['QueueUrl']);
+		Zotero_DB::query('DELETE FROM storageFileItems WHERE itemID=?',$id,$this->shard);
+		Zotero_DB::query('UPDATE itemAttachments SET storageModTime=1700000000000 WHERE itemID=?',$id,$this->shard);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NOW()-INTERVAL 100 DAY,
+			indexSelected=1,indexCacheID=MD5(RAND()),indexLastDemand=NOW()-INTERVAL 100 DAY,
+			coveredLibraryVersion=1,generationPriority=1 WHERE libraryID=?',$lib,$this->shard);
+		$this->upload($id,false);
+		$this->assertSame([], $this->pending());
+		$this->upload($id);
+		$this->assertNull($this->mock->getLastCommand());
+		$this->assertEquals(1,Zotero_DB::valueQuery('SELECT version FROM items WHERE itemID=?',$id,$this->shard));
+		$this->assertSame(['ABCD2345'],array_column($this->pending(),'itemKey'));
+		$this->assertSame(['ABCD2345'],$this->discover());
+		$this->assertSame(0,$this->head());
+		$this->assertSame([],Zotero_ItemEmbeddings::getChanges($lib,['modelVersion'=>1])['items']);
+
+		// A shared artifact grants no download until this library publishes the binding.
+		$this->register($this->candidate());
+		try { Zotero_AttachmentEmbeddings::getPublishedArtifact($lib,'ABCD2345',1); $this->fail('Unpublished download'); }
+		catch (HTTPException $e) { $this->assertSame(404,$e->getCode()); }
+
+		// A separate metadata pass already reached the library head, without seeing the old attachment.
+		$head = (int)Zotero_Libraries::getUpdatedVersion($lib);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=? WHERE libraryID=?',[$head,$lib],$this->shard);
+		$this->mock->append(new RuntimeException('Queue unavailable'),new \Aws\Result(['MessageId'=>'retry']));
+		Zotero_LibraryEmbeddingModels::request($lib,1);
+		Zotero_LibraryEmbeddingModels::request($lib,1);
 		$this->assertCount(0,$this->mock);
+		$command = $this->mock->getLastCommand();
+		$this->assertSame(TEST_LIVE_QUEUE_URL,$command['QueueUrl']);
+		$this->assertSame(['libraryID'=>$lib,'modelVersion'=>1,'sinceVersion'=>$head,'upperVersion'=>$head],
+			json_decode($command['MessageBody'],true));
+		$this->assertSame(1,$this->adopt());
+		$this->upload($id);
+		$this->assertSame([],$this->pending());
+		$this->assertSame(1,$this->head());
+	}
+
+	public function testUploadTracksRetainedModelMissingFromLocalConfig() {
+		$models = Z_CONFIG::$EMBEDDING_MODELS;
+		$id = $this->items[0];
+		foreach ([[2=>$models[2]], []] as $localModels) {
+			Zotero_Storage::deleteFileItemInfo(Zotero_Items::get($this->libraries[0],$id));
+			Z_CONFIG::$EMBEDDING_MODELS = $localModels;
+			$this->upload($id);
+			Z_CONFIG::$EMBEDDING_MODELS = $models;
+			$this->assertSame(['ABCD2345'],array_column($this->pending(),'itemKey'));
+		}
+	}
+
+	public function testUploadBurstWakesSearchOnceAndRechecksOlderItemsAfterPublication() {
+		$lib = $this->libraries[0];
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexSelected=1,indexCacheID=MD5(RAND()),
+			indexLastDemand=NOW(),generationPriority=1,coveredLibraryVersion=1 WHERE libraryID=?',$lib,$this->shard);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand,generationPriority)
+			VALUES (?,2,NOW(),3)',$lib,$this->shard);
+		$this->mock->append(new \Aws\Result(['MessageId'=>'first']),new \Aws\Result(['MessageId'=>'next-burst']));
+		$keys = [$this->items[0]=>'ABCD2345'];
+		foreach (['FILE2345','FILE2346'] as $key) {
+			$id = Zotero_ID::get('items');
+			$keys[$id] = $key;
+			Zotero_DB::query('INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version) VALUES (?,?,14,?,1)',[$id,$lib,$key],$this->shard);
+			Zotero_DB::query("INSERT INTO itemAttachments (itemID,linkMode,mimeType,path) VALUES (?,'IMPORTED_FILE','application/pdf','storage:fixture.pdf')",$id,$this->shard);
+		}
+		ksort($keys);
+		[$older,$first,$second] = array_keys($keys);
+		foreach ([$first,$second] as $id) {
+			$this->upload($id);
+			Zotero_Items::unload($id);
+		}
+		$this->assertCount(1,$this->mock);
+		$command = $this->mock->getLastCommand();
+		$this->assertSame(TEST_LIVE_QUEUE_URL,$command['QueueUrl']);
+		$hint = json_decode($command['MessageBody'],true);
+		$this->assertArrayNotHasKey('itemKeys',$hint);
+		$this->assertGreaterThan(0,$hint['sinceVersion']);
+		$this->assertSame([$keys[$first],$keys[$second]],array_column($this->pending(2),'itemKey'));
+		$batch = $this->pending(1);
+		$this->assertSame([['itemID'=>(string)$first,'itemKey'=>$keys[$first]]],$batch);
+		$this->register($this->candidate());
+		$publish = fn($key) => Zotero_ItemEmbeddings::importItems($lib,1,[(object)['itemKey'=>$key,'sourceHash'=>$this->sourceHash]]);
+		// A retryable error on the first PDF must not prevent publishing the second.
+		$failedID = $batch[0]['itemID'];
+		$this->assertSame([$keys[$second]],array_column($this->pending(1,$failedID),'itemKey'));
+		$publish($keys[$second]);
+		$this->assertSame([], $this->pending(1,$failedID));
+		$this->assertSame($batch, $this->pending()); // Redelivery retries the skipped PDF.
+		// An older attachment arrives while the worker processes the remaining batch.
+		$this->upload($older);
+		Zotero_Items::unload($older);
+		$this->assertCount(1,$this->mock);
+		$publish($keys[$first]);
+		$this->assertSame([$keys[$older]],array_column($this->pending(),'itemKey'));
+		$publish($keys[$older]);
+		$this->assertSame([],$this->pending());
+		$this->assertEquals(3,Zotero_DB::valueQuery('SELECT COUNT(*) FROM itemAttachmentEmbeddings
+			WHERE libraryID=? AND modelVersion=2 AND embeddingsVersion IS NULL',$lib,$this->shard));
+		// A retained desktop-only model never woke, and purge removes its pending rows.
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=? AND modelVersion=2',$lib,$this->shard);
+		$this->assertSame(3,Zotero_LibraryEmbeddingModels::purge($this->shard,[$lib-1,0],4)['deleted']);
+		$this->assertArrayNotHasKey(2,Zotero_LibraryEmbeddingModels::rows($lib,$this->shard));
+		$this->upload($this->items[0]);
+		$this->assertCount(1,$this->mock);
+		$this->assertSame(3,$this->head());
+		// The next burst needs its own hint, even if no metadata changed.
+		Zotero_Storage::deleteFileItemInfo(Zotero_Items::get($lib,$this->items[0]));
+		$this->upload($this->items[0]);
+		$this->assertCount(0,$this->mock);
+		$this->assertSame(['ABCD2345'],array_column($this->pending(),'itemKey'));
+	}
+
+	public function testVersionedReplacementsWakeSearchWhileAnotherUploadIsPending() {
+		$lib = $this->libraries[0];
+		$other = Zotero_ID::get('items');
+		Zotero_DB::query("INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version) VALUES (?,?,14,'FILE2345',1)",[$other,$lib],$this->shard);
+		Zotero_DB::query("INSERT INTO itemAttachments (itemID,linkMode,mimeType,path) VALUES (?,'IMPORTED_FILE','application/pdf','storage:fixture.pdf')",$other,$this->shard);
+		$this->upload($other);
+		Zotero_Items::unload($other);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexSelected=1,indexCacheID=MD5(RAND()),
+			indexLastDemand=NOW(),generationPriority=1 WHERE libraryID=?',$lib,$this->shard);
+
+		$item = Zotero_Items::get($lib,$this->items[0]);
+		$info = new Zotero_StorageFileInfo();
+		$info->hash = md5("replacement $lib");
+		$info->filename = 'fixture.pdf';
+		$info->size = 100;
+		$info->mtime = 1700000000000;
+		$fileID = Zotero_Storage::addFile($info);
+		try {
+			// First replace the file, then change only its MIME type.
+			foreach ([null,'application/octet-stream'] as $type) {
+				$info->contentType = $type;
+				$since = (int)Zotero_Libraries::getUpdatedVersion($lib);
+				Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=? WHERE libraryID=?',[$since,$lib],$this->shard);
+				$this->assertSame([1=>1],Zotero_Storage::updateFileItemInfo($item,$fileID,$info));
+				$this->assertSame(['FILE2345'],array_column($this->pending(),'itemKey'));
+				$page = Zotero_ItemEmbeddings::getItemsToProcess($lib,1,(object)[
+					'sinceVersion'=>$since,'upperVersion'=>$since+1,'regularItems'=>true,
+					'maxItems'=>10,'scanLimit'=>10,'maxResponseBytes'=>65536]);
+				$this->assertSame(['ABCD2345'],array_column($page['items'],'itemKey'));
+			}
+		}
+		finally {
+			Zotero_Storage::deleteFileItemInfo($item);
+			Zotero_DB::query('DELETE FROM storageFiles WHERE storageFileID=?',$fileID);
+		}
+	}
+
+	public function testUploadSkipsEmbeddedImagesAndLibrariesWithoutModels() {
+		$id = $this->items[0];
+		Zotero_DB::query("UPDATE itemAttachments SET linkMode='EMBEDDED_IMAGE' WHERE itemID=?",$id,$this->shard);
+		$this->upload($id);
+		$this->assertSame([],$this->pending());
+		Zotero_Items::unload($id);
+		Zotero_DB::query("UPDATE itemAttachments SET linkMode='IMPORTED_FILE' WHERE itemID=?",$id,$this->shard);
+		Zotero_DB::query('DELETE FROM libraryEmbeddingModels WHERE libraryID=?',$this->libraries[0],$this->shard);
+		$this->upload($id);
+		$this->assertEquals(0,Zotero_DB::valueQuery('SELECT COUNT(*) FROM itemAttachmentEmbeddings WHERE itemID=?',$id,$this->shard));
 	}
 
 	public function testLookupRequiresModelAndCurrentLease() {
@@ -531,7 +676,7 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		Zotero_DB::query("INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version,dateAdded,dateModified,serverDateModified) VALUES (?,?,2,'WXYZ2345',1,NOW(),NOW(),NOW())",[$parentID,$this->libraries[0]],$this->shard);
 		$item=Zotero_Items::get($this->libraries[0],$this->items[0]);
 		Zotero_DB::beginTransaction(); Zotero_Libraries::updateVersionAndTimestamp($this->libraries[0]);
-		$item->setField('title','Renamed PDF'); $item->attachmentLastRead='2026-11-10T12:00:00Z';
+		$item->setField('title','Renamed PDF'); $item->attachmentLastRead=strtotime('2026-11-10T12:00:00Z');
 		$item->attachmentFilename='renamed.pdf'; $item->attachmentStorageModTime=123456789; $item->save(); Zotero_DB::commit();
 		$this->assertSame(2,(int)Zotero_DB::valueQuery('SELECT COUNT(*) FROM itemAttachmentEmbeddings WHERE itemID=?',$item->id,$this->shard));
 		$this->assertSame([],$this->discover());
@@ -565,12 +710,13 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$info->size=(int)Zotero_DB::valueQuery('SELECT size FROM storageFiles WHERE storageFileID=?',$this->fileID); $info->contentType='application/pdf';
 		$fileID=Zotero_Storage::addFile($info); $item=Zotero_Items::get($this->libraries[1],$this->items[1]);
 		try {
-			Zotero_Storage::updateFileItemInfo($item,$fileID,$info);
+			$wakeups = Zotero_Storage::updateFileItemInfo($item,$fileID,$info);
+			$this->assertSame([1=>2],$wakeups);
 			$this->mock->append(new \Aws\Result(['MessageId'=>'rebind']));
 			Zotero_SemanticSearch::flushRefreshes();
 			$this->assertSame(['libraryID'=>$this->libraries[1],'refresh'=>['itemKeys'=>['ABCD2345']]],json_decode($this->mock->getLastCommand()['MessageBody'],true));
 			$this->assertSame((int)$fileID,(int)Zotero_DB::valueQuery('SELECT storageFileID FROM storageFileItems WHERE itemID=?',$item->id,$this->shard));
-			$this->assertSame(0,(int)Zotero_DB::valueQuery('SELECT COUNT(*) FROM itemAttachmentEmbeddings WHERE itemID=?',$item->id,$this->shard));
+			$this->assertEquals(1,Zotero_DB::valueQuery('SELECT COUNT(*) FROM itemAttachmentEmbeddings WHERE itemID=? AND embeddingsVersion IS NULL',$item->id,$this->shard));
 			$this->assertIsInt($this->adopt(1)); // Same bytes reuse the master artifact after rebinding.
 			$this->assertSame(2,$this->head(1));
 		}

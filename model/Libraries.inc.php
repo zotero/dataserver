@@ -299,11 +299,14 @@ class Zotero_Libraries {
 	/**
 	 * Get library version from the database
 	 */
-	public static function getVersion($libraryID) {
+	public static function getVersion($libraryID, $forUpdate = false) {
 		// Default empty library
 		if ($libraryID === 0) return 0;
 		
 		$sql = "SELECT version FROM shardLibraries WHERE libraryID=?";
+		if ($forUpdate) {
+			$sql .= " FOR UPDATE";
+		}
 		$version = Zotero_DB::valueQuery(
 			$sql, $libraryID, Zotero_Shards::getByLibraryID($libraryID)
 		);

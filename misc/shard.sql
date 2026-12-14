@@ -116,9 +116,10 @@ CREATE TABLE `itemAttachmentEmbeddings` (
   `itemID` bigint unsigned NOT NULL,
   `libraryID` int unsigned NOT NULL,
   `modelVersion` int unsigned NOT NULL,
-  `embeddingsVersion` int unsigned NOT NULL,
+  `embeddingsVersion` int unsigned DEFAULT NULL, -- NULL until processing completes
   `failureCode` tinyint unsigned DEFAULT NULL,
   CONSTRAINT `itemAttachmentFailureCode` CHECK (`failureCode` > 0),
+  CHECK (`embeddingsVersion` IS NOT NULL OR `failureCode` IS NULL),
   PRIMARY KEY (`itemID`,`modelVersion`),
   KEY `libraryModelVersion` (`libraryID`,`modelVersion`,`embeddingsVersion`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;

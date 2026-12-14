@@ -482,7 +482,9 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$proof = ['sinceVersion'=>0,'upperVersion'=>10,'final'=>false,'itemIDs'=>[(string)$this->itemID]];
 		$import = ['items'=>[$this->candidate()],'coverage'=>$proof];
 		$next = ['sinceVersion'=>0,'upperVersion'=>10,'maxItems'=>10,'scanLimit'=>10,'regularItems'=>true,'maxResponseBytes'=>8192];
+		$uploads = ['pendingAttachments'=>true,'limit'=>100];
 		foreach ([['next'=>['scanLimit'=>0]+$next], ['next'=>$next,'endOfTurn'=>true],
+				['next'=>$uploads], ['next'=>['afterItemID'=>'1']+$uploads,'import'=>['items'=>$import['items'],'coverage'=>['final'=>true]+$proof]],
 				['next'=>$next,'import'=>['items'=>$import['items'],'coverage'=>['final'=>true]+$proof]]] as $invalid) {
 			try { $controller->exchange($invalid + ['import'=>$import]); $this->fail('Malformed request committed'); }
 			catch (HTTPException $e) { $this->assertSame(400,$e->getCode()); }
@@ -505,7 +507,9 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame(2, $priority());
 		Zotero_DB::query('UPDATE shardLibraries SET version=11 WHERE libraryID=?', $this->libraryID, $this->shardID);
 		$last = ['items'=>[$note],'coverage'=>['final'=>true,'itemIDs'=>[(string)$noteID]] + $proof];
-		$this->assertSame(['confirmed'=>true],$controller->exchange(['import'=>$last,'endOfTurn'=>true]));
+		$handoff = $controller->exchange(['import'=>$last,'next'=>$uploads]);
+		$this->assertTrue($handoff['confirmed']);
+		$this->assertSame(['items'=>[]],$handoff['next']);
 		$this->assertEquals(10,Zotero_LibraryEmbeddingModels::rows($this->libraryID,$this->shardID)[1]['coveredLibraryVersion']);
 		$this->assertSame(1, $priority());
 		// A replay cannot promote an already covered model a second time.
@@ -653,20 +657,18 @@ class ItemEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame(['ABCD2345'],array_column(Zotero_ItemEmbeddings::getItemsToProcess($this->libraryID,1,$body)['items'],'itemKey'));
 	}
 
-	public function testTargetedDiscoveryValidatesKeysAndReturnsEachItemOnce() {
-		$body = (object) ['sinceVersion'=>0,'maxItems'=>100,'scanLimit'=>100,
-			'regularItems'=>true,'maxResponseBytes'=>4194304];
-		foreach ([[new stdClass(), 'ABCD2345'], ['invalid', 'ABCD2345']] as $keys) {
-			$body->itemKeys = $keys;
+	public function testPendingDiscoveryBoundsTheBatchAndRejectsMetadataRanges() {
+		$body = ['pendingAttachments'=>true,'limit'=>100];
+		Zotero_ItemEmbeddings::validateDiscoveryRequest((object)$body);
+		foreach ([['sinceVersion'=>0],['itemKeys'=>['ABCD2345']],['pendingAttachments'=>false],['afterItemID'=>-1],
+				['afterItemID'=>'0'],['afterItemID'=>'18446744073709551616'],['limit'=>0],['limit'=>101],
+				['maxResponseBytes'=>1023]] as $invalid) {
 			try {
-				Zotero_ItemEmbeddings::validateDiscoveryRequest($body);
-				$this->fail('Malformed target keys must be rejected');
+				Zotero_ItemEmbeddings::validateDiscoveryRequest((object)($invalid+$body));
+				$this->fail('Invalid pending discovery request accepted');
 			}
 			catch (HTTPException $e) { $this->assertSame(400, $e->getCode()); }
 		}
-		$body->itemKeys = ['ABCD2345', 'ABCD2345'];
-		$this->assertSame(['ABCD2345'], array_column(
-			Zotero_ItemEmbeddings::getItemsToProcess($this->libraryID,1,$body)['items'], 'itemKey'));
 	}
 
 	public function testSourceHintsOnlyRequestDefinedModels() {

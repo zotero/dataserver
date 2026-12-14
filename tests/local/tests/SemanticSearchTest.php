@@ -73,6 +73,26 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		return ['libraryID'=>$this->libraryID] + array_intersect_key($item, array_flip(['kind','modelVersion','itemKey','publicationVersion']));
 	}
 
+	private function addLateUpload($models) {
+		$library = $this->libraryID;
+		// An old attachment becomes eligible when its file arrives, without an item-version change.
+		$id = Zotero_ID::get('items');
+		$this->items[] = $id;
+		Zotero_DB::query("INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version,dateAdded,dateModified,serverDateModified)
+			VALUES (?,?,14,'FILE2345',5,NOW(),NOW(),NOW())", [$id,$library], $this->shard);
+		Zotero_DB::query("INSERT INTO itemAttachments (itemID,linkMode,mimeType,path) VALUES (?,'IMPORTED_FILE','application/pdf','storage:coverage.pdf')", $id, $this->shard);
+		$hash = md5("coverage $library");
+		Zotero_DB::query("INSERT INTO storageFiles (hash,filename,size,zip) VALUES (?,'coverage.pdf',1,0)", $hash);
+		$file = Zotero_DB::valueQuery('SELECT storageFileID FROM storageFiles WHERE hash=?',$hash);
+		$this->storageFiles[] = $file;
+		Zotero_DB::query('INSERT INTO storageFileItems (storageFileID,itemID,mtime,size) VALUES (?,?,0,1)',[$file,$id],$this->shard);
+		Zotero_DB::query('UPDATE shardLibraries SET version=11 WHERE libraryID=?',$library,$this->shard);
+		foreach ($models as $model) {
+			Zotero_DB::query('INSERT INTO itemAttachmentEmbeddings (itemID,libraryID,modelVersion) VALUES (?,?,?)',[$id,$library,$model],$this->shard);
+		}
+		return [$id,$hash];
+	}
+
 	private function finishPass($model, $since = 0, $candidates = [], $cache = null) {
 		$page = Zotero_ItemEmbeddings::getItemsToProcess($this->libraryID,$model,(object)[
 			'sinceVersion'=>$since,'maxItems'=>100,'scanLimit'=>100,'regularItems'=>true,'maxResponseBytes'=>4194304]);
@@ -137,6 +157,10 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame(['WXYZ2345','ATCH2345'], $search(['CHLD2345']));
 		Zotero_DB::query('DELETE FROM collectionItems WHERE collectionID=? AND itemID=?', [$collections[0], $this->items[0]], $this->shard);
 		$this->assertSame(['SLNF2345'], $search(['CLLN2345']));
+		// A replacement still awaiting processing cannot scope a search or return its old hit.
+		Zotero_DB::query('UPDATE itemAttachmentEmbeddings SET embeddingsVersion=NULL WHERE itemID=?',$this->items[3],$this->shard);
+		$this->assertSame([], $search(['CLLN2345']));
+		$this->assertSame([], ReadySemanticSearch::search($this->libraryID,'solar',5,['CLLN2345'])['items']);
 		Zotero_DB::query('INSERT INTO deletedItems (itemID) VALUES (?)', $this->items[1], $this->shard);
 		$this->assertSame([], $search(['CHLD2345']));
 		Zotero_DB::query('INSERT INTO deletedCollections (collectionID) VALUES (?)', $collections[0], $this->shard);
@@ -225,32 +249,16 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->page(['acknowledgement'=>$batch['acknowledgement']]);
 		$this->assertFalse($search()['partial']);
 
-		// An old attachment becomes eligible when its file arrives, without an item-version change.
-		$id = Zotero_ID::get('items');
-		$this->items[] = $id;
-		Zotero_DB::query("INSERT INTO items (itemID,libraryID,itemTypeID,`key`,version,dateAdded,dateModified,serverDateModified)
-			VALUES (?,?,14,'FILE2345',5,NOW(),NOW(),NOW())", [$id,$library], $this->shard);
-		Zotero_DB::query("INSERT INTO itemAttachments (itemID,linkMode) VALUES (?,'IMPORTED_FILE')", $id, $this->shard);
-		$hash = md5("coverage $library");
-		Zotero_DB::query("INSERT INTO storageFiles (hash,filename,size,zip) VALUES (?,'coverage.pdf',1,0)", $hash);
-		$file = Zotero_DB::valueQuery('SELECT storageFileID FROM storageFiles WHERE hash=?',$hash);
-		$this->storageFiles[] = $file;
-		Zotero_DB::query('INSERT INTO storageFileItems (storageFileID,itemID,mtime,size) VALUES (?,?,0,1)',[$file,$id],$this->shard);
-		Zotero_DB::query('UPDATE shardLibraries SET version=11 WHERE libraryID=?',$library,$this->shard);
-		// Old file registration is delivered by key. The metadata pass sees an empty (10,11] range.
-		$this->assertFalse($search()['partial']);
-		$upload = Zotero_ItemEmbeddings::getItemsToProcess($library,1,(object)['sinceVersion'=>0,
-			'itemKeys'=>['FILE2345'],'maxItems'=>1,'scanLimit'=>1,'regularItems'=>true,'maxResponseBytes'=>4096]);
-		$this->assertSame(['FILE2345'], array_column($upload['items'],'itemKey'));
-		$this->assertFalse($upload['canConfirm']);
+		[$id,$hash] = $this->addLateUpload([1]);
+		// Even after the empty (10,11] metadata range is confirmed, the upload still needs processing.
 		$this->assertTrue($this->finishPass(1,10));
-		$result = $search();
-		$this->assertSame(['partial'=>false,'items'=>[
-			['itemKey'=>$batch['items'][0]['itemKey']]
-		]], $result);
+		$this->assertFalse($this->finishPass(1));
+		$upload = Zotero_ItemEmbeddings::getItemsToProcess($library,1,(object)['pendingAttachments'=>true,'limit'=>1]);
+		$this->assertSame(['items'=>[['itemID'=>(string)$id,'itemKey'=>'FILE2345']]],$upload);
+		$refresh = Zotero_SemanticSearch::indexing($library,(object)['refresh'=>(object)['itemKeys'=>['FILE2345']]]);
+		$this->assertSame([], $refresh['items']);
 
-		Zotero_DB::query('INSERT INTO itemAttachmentEmbeddings (itemID,libraryID,modelVersion,embeddingsVersion,failureCode) VALUES (?,?,1,3,1)',[$id,$library],$this->shard);
-		Zotero_DB::query('UPDATE shardLibraries SET embeddingsVersion=3 WHERE libraryID=?',$library,$this->shard);
+		Zotero_ItemEmbeddings::importItems($library,1,[(object)['itemKey'=>'FILE2345','sourceHash'=>$hash,'itemVersion'=>5,'failureCode'=>1]]);
 		$this->assertTrue($this->finishPass(1));
 		$this->assertTrue($search()['partial']);
 		$this->page(['acknowledgement'=>$this->page()['acknowledgement']]);
@@ -935,8 +943,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 			$this->assertEquals(4,Zotero_DB::valueQuery('SELECT embeddingsVersion FROM shardLibraries WHERE libraryID=?',$this->libraryID,$this->shard));
 
 			ob_clean();
-			$controller->body(['modelVersion'=>1,'next'=>['sinceVersion'=>0,'itemKeys'=>['ABCD2345'],'scanLimit'=>1,
-				'maxItems'=>1,'regularItems'=>true,'maxResponseBytes'=>4096]]);
+			$controller->body(['modelVersion'=>1,'next'=>['pendingAttachments'=>true,'limit'=>1]]);
 			$controller->process();
 			$this->assertSame([],json_decode(ob_get_contents(),true)['next']['items']);
 			$this->assertSame(3,$attempts);

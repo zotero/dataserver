@@ -92,7 +92,6 @@ class Z_CONFIG {
 		]
 	];
 	// Refresh coalesces demand writes. SQL retention runs from the later of desktop and search demand.
-	// When shortening this interval, retain the old upload cutoff until pending generation passes finish.
 	public static $EMBEDDING_LEASE_REFRESH_SECONDS = 3600;
 	public static $EMBEDDING_SQL_RETENTION_SECONDS = 15552000;
 	public static $SEMANTIC_SEARCH_REQUEST_INTERVAL = 60;
