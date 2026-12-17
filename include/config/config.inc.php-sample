@@ -22,6 +22,9 @@ class Z_CONFIG {
 	public static $AWS_ACCESS_KEY = ''; // leave credentials empty to use IAM role
 	public static $AWS_SECRET_KEY = '';
 	public static $S3_BUCKET = '';
+	// Role assumed to sign presigned S3 upload/download requests for clients (leave empty to use the
+	// instance credentials)
+	public static $S3_PRESIGN_ROLE_ARN = '';
 	public static $S3_BUCKET_CACHE = '';
 	public static $S3_BUCKET_FULLTEXT = '';
 	// DynamoDB table holding per-library full-text indexing state (deindexed flag).

@@ -31,6 +31,18 @@ class Zotero_Storage {
 	public static $uploadQueueLimit = 10;
 	public static $uploadQueueTimeout = 300;
 	private static $s3PresignedRequestTTL = 3600;
+	// Assumed-role sessions for presigning are requested for an hour (the maximum when chaining
+	// from the instance role) and replaced after 14 minutes, so a cached session always has at
+	// least 46 minutes left. Presigned requests stop working when the session that signed them
+	// expires, so their expiration is capped at the session's expiration minus a margin for clock
+	// skew, giving upload policies at least 45 minutes. If a new session can't be obtained, the
+	// previous one is used while it has at least 10 minutes left.
+	private static $presignSessionDuration = 3600;
+	private static $presignSessionMaxAge = 840;
+	private static $presignSessionMinRemaining = 600;
+	private static $presignExpirationMargin = 60;
+	private static $presignFailureCacheTime = 60;
+	private static $presignCredentials;
 	
 	public static function getDownloadDetails($item) {
 		// TODO: get attachment link mode value from somewhere
@@ -114,12 +126,133 @@ class Zotero_Storage {
 			}
 		}
 		
-		$cmd = $s3Client->getCommand('GetObject', [
+		$presignClient = self::createPresignS3Client();
+		$cmd = $presignClient->getCommand('GetObject', [
 			'Bucket' => Z_CONFIG::$S3_BUCKET,
 			'Key' => $key,
 			'ResponseContentType' => $info['zip'] ? 'application/zip' : $contentType
 		]);
-		return (string) $s3Client->createPresignedRequest($cmd, "+$ttl seconds")->getUri();
+		return (string) $presignClient->createPresignedRequest(
+			$cmd, self::getPresignExpiration($ttl)
+		)->getUri();
+	}
+	
+	
+	/**
+	 * Create an S3 client for signing presigned requests that clients send to S3 directly
+	 *
+	 * If Z_CONFIG::$S3_PRESIGN_ROLE_ARN is set, the client uses credentials for that role, which
+	 * can only get and put objects in the storage bucket. Otherwise it uses the default
+	 * credentials. Server-side S3 calls should use a regular client.
+	 *
+	 * @param array $args  Additional S3 client arguments (e.g., 'endpoint')
+	 * @return \Aws\S3\S3Client
+	 */
+	public static function createPresignS3Client(array $args = []) {
+		$credentials = self::getPresignCredentials();
+		if ($credentials) {
+			$args['credentials'] = $credentials;
+		}
+		return Z_Core::$AWS->createS3($args);
+	}
+	
+	
+	/**
+	 * Get the expiration timestamp for a presigned request
+	 *
+	 * @param int $ttl  Requested lifetime in seconds
+	 * @return int  Unix timestamp, capped to the presign session's expiration minus a margin
+	 */
+	private static function getPresignExpiration($ttl) {
+		$expiration = time() + $ttl;
+		$credentials = self::getPresignCredentials();
+		if ($credentials && $credentials->getExpiration()) {
+			$expiration = min(
+				$expiration,
+				$credentials->getExpiration() - self::$presignExpirationMargin
+			);
+		}
+		return $expiration;
+	}
+	
+	
+	/**
+	 * Get assumed-role credentials for presigning, cached in APCu
+	 *
+	 * @return \Aws\Credentials\Credentials|null  Credentials, or null to use the default
+	 *     credentials (no role configured, or no usable session)
+	 */
+	private static function getPresignCredentials() {
+		if (empty(Z_CONFIG::$S3_PRESIGN_ROLE_ARN)) {
+			return null;
+		}
+		$roleARN = Z_CONFIG::$S3_PRESIGN_ROLE_ARN;
+		if (isset(self::$presignCredentials[$roleARN])) {
+			return self::$presignCredentials[$roleARN] ?: null;
+		}
+		
+		$cacheKey = 'presignCredentials_' . $roleARN;
+		$failureCacheKey = 'presignCredentialsFailure_' . $roleARN;
+		$useAPCu = function_exists('apcu_enabled') && apcu_enabled();
+		$credentials = null;
+		
+		$previous = $useAPCu ? apcu_fetch($cacheKey) : false;
+		if (!($previous instanceof \Aws\Credentials\Credentials)) {
+			$previous = null;
+		}
+		$remaining = $previous ? $previous->getExpiration() - time() : 0;
+		
+		// Use the cached session until it's $presignSessionMaxAge old
+		if ($previous
+				&& $remaining > self::$presignSessionDuration - self::$presignSessionMaxAge) {
+			$credentials = $previous;
+		}
+		// Otherwise get a new session, unless that recently failed
+		else if (!$useAPCu || !apcu_fetch($failureCacheKey)) {
+			$credentials = self::assumePresignRole($roleARN);
+			if ($useAPCu) {
+				if ($credentials) {
+					apcu_store($cacheKey, $credentials, $credentials->getExpiration() - time());
+				}
+				else {
+					apcu_store($failureCacheKey, true, self::$presignFailureCacheTime);
+				}
+			}
+		}
+		
+		// Without a new session, fall back to the previous one if it has enough time left
+		if (!$credentials && $previous && $remaining >= self::$presignSessionMinRemaining) {
+			$credentials = $previous;
+		}
+		
+		self::$presignCredentials[$roleARN] = $credentials ?: false;
+		return $credentials;
+	}
+	
+	
+	/**
+	 * Assume the presign role and get credentials for a new session
+	 *
+	 * @param string $roleARN
+	 * @return \Aws\Credentials\Credentials|null  Credentials, or null on error
+	 */
+	private static function assumePresignRole($roleARN) {
+		$sessionName = substr(
+			'dataserver-' . preg_replace('/[^\w+=,.@-]/', '', (string) gethostname()), 0, 64
+		);
+		try {
+			$stsClient = Z_Core::$AWS->createSts();
+			$result = $stsClient->assumeRole([
+				'RoleArn' => $roleARN,
+				'RoleSessionName' => $sessionName,
+				'DurationSeconds' => self::$presignSessionDuration
+			]);
+			return $stsClient->createCredentials($result);
+		}
+		catch (Exception $e) {
+			Z_Core::logError("Error assuming presign role $roleARN: " . $e->getMessage());
+			return null;
+		}
 	}
 	
 	
@@ -746,7 +879,7 @@ class Zotero_Storage {
 		return $postObject->getFormInputs();
 		*/
 		
-		$s3Client = Z_Core::$AWS->createS3();
+		$s3Client = self::createPresignS3Client();
 		$credentials = $s3Client->getCredentials()->wait();
 		$accessKey = $credentials->getAccessKeyId();
 		$secretKey = $credentials->getSecretKey();
@@ -770,12 +903,11 @@ class Zotero_Storage {
 		
 		$policy = [
 			'expiration' => gmdate(
-				'Y-m-d\TG:i:s\Z', strtotime('+' . self::$s3PresignedRequestTTL . ' seconds')
+				'Y-m-d\TH:i:s\Z', self::getPresignExpiration(self::$s3PresignedRequestTTL)
 			),
 			'conditions' => [
 				['bucket' => Z_CONFIG::$S3_BUCKET],
 				['key' => $info->hash],
-				['acl' => 'private'],
 				['Content-MD5' => $contentMD5],
 				['content-length-range', $info->size, $info->size],
 				['success_action_status' => $successStatus],
@@ -803,7 +935,6 @@ class Zotero_Storage {
         
         $result = [
 			"key" => $info->hash,
-			"acl"  => 'private',
 			'Content-MD5' => $contentMD5,
 			"success_action_status"  => $successStatus,
 			"x-amz-storage-class" => 'INTELLIGENT_TIERING',
