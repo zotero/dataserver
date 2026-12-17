@@ -235,7 +235,7 @@ $awsConfig = [
 // IAM role authentication
 if (empty(Z_CONFIG::$AWS_ACCESS_KEY)) {
 	// If APC cache is available, use that to cache temporary credentials
-	if (function_exists('apc_store')) {
+	if (function_exists('apcu_store')) {
 		$cache = new PsrCacheAdapter(new ApcuAdapter());
 	}
 	// Otherwise use temp dir
