@@ -95,6 +95,10 @@ $router->map('/keys/sessions/complete', ['controller' => 'LoginSessions', 'actio
 $router->map('/keys/sessions/:objectKey/info', ['controller' => 'LoginSessions', 'action' => 'info']);
 $router->map('/keys/sessions/:objectKey', ['controller' => 'LoginSessions', 'action' => 'sessions']);
 
+// One-time tokens for opening web pages from the client
+$router->map('/users/i:objectUserID/websession', ['controller' => 'WebSessions', 'action' => 'create']);
+$router->map('/websession/redeem', ['controller' => 'WebSessions', 'action' => 'redeem']);
+
 // User API keys
 $router->map('/keys/:objectName', array('controller' => 'Keys'));
 $router->map('/users/i:objectUserID/keys/:objectName', array('controller' => 'Keys'));

@@ -46,6 +46,10 @@ class Z_CONFIG {
 		'fulltext-migration' => [
 			'host' => 'redis-transient.localdomain:6379',
 			'cluster' => true
+		],
+		'web-sessions' => [
+			'host' => 'redis-transient.localdomain:6379',
+			'cluster' => true
 		]
 	];
 
