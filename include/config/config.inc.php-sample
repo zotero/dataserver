@@ -51,6 +51,9 @@ class Z_CONFIG {
 
 	public static $REDIS_PREFIX = '';
 	
+	// Tell clients to show the Zotero Storage banner on quota errors
+	public static $STORAGE_BANNER_ENABLED = false;
+	
 	public static $MEMCACHED_ENABLED = true;
 	public static $MEMCACHED_SERVERS = array(
 		'memcached1.localdomain:11211:2', 'memcached2.localdomain:11211:1'

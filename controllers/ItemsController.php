@@ -1014,6 +1014,9 @@ class ItemsController extends ApiController {
 					header("Zotero-Storage-Usage: $usageMB");
 					header("Zotero-Storage-Quota: $quota");
 					header("Zotero-Storage-UserID: ". ($group ? $group->ownerUserID : $this->objectUserID));
+					if (!empty(Z_CONFIG::$STORAGE_BANNER_ENABLED)) {
+						header("Zotero-Storage-Banner: 1");
+					}
 					$this->e413("File would exceed quota ($requestedMB > $quota)");
 				}
 				
