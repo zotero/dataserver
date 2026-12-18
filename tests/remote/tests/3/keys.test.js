@@ -407,6 +407,64 @@ describe('Keys', function () {
 			return API.getJSONFromResponse(response).key;
 		}
 		
+		// Creates a key the way clients do: legacy names with credentials and suffixed names
+		// via a login session
+		async function createAutomaticKey(name) {
+			API.useAPIKey('');
+			let userAgents = {
+				'Automatic Zotero Client Key (macOS)': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15) Zotero/7.0',
+				'Automatic Zotero Client Key (Windows)': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Zotero/7.0'
+			};
+			let response;
+			if (userAgents[name]) {
+				response = await API.post(
+					'keys/sessions',
+					'',
+					[`User-Agent: ${userAgents[name]}`]
+				);
+				assert201(response);
+				let sessionToken = API.getJSONFromResponse(response).sessionToken;
+				
+				response = await API.superPost(
+					'keys/sessions/complete',
+					JSON.stringify({
+						sessionToken,
+						userID: config.get('userID'),
+						access: {
+							user: {
+								library: true
+							}
+						}
+					})
+				);
+				assert204(response);
+				
+				response = await API.get(`keys/sessions/${sessionToken}`);
+				assert200(response);
+				let key = API.getJSONFromResponse(response).apiKey;
+				assert.equal((await getKeyJSON(key)).name, name);
+				return key;
+			}
+			
+			response = await API.post(
+				'keys',
+				JSON.stringify({
+					username: config.get('username'),
+					password: config.get('password'),
+					name,
+					access: {
+						user: {
+							library: true
+						}
+					}
+				})
+			);
+			assert201(response);
+			let json = API.getJSONFromResponse(response);
+			assert.equal(json.name, name);
+			return json.key;
+		}
+		
 		async function getKeyJSON(key) {
 			let response = await API.superGet(`keys/${key}`);
 			assert200(response);
@@ -420,8 +478,54 @@ describe('Keys', function () {
 		}
 		
 		for (let name of automaticNames) {
+			it(`shouldn't allow creating a key named '${name}' as root`, async function () {
+				let response = await API.superPost(
+					`users/${config.get('userID')}/keys`,
+					JSON.stringify({
+						name,
+						access: {
+							user: {
+								library: true
+							}
+						}
+					})
+				);
+				assert400(response);
+			});
+		}
+		
+		it("shouldn't allow creating a key with a login-session name with credentials", async function () {
+			API.useAPIKey('');
+			for (let name of ['Automatic Zotero Client Key (macOS)', 'Automatic Zotero Client Key (Windows)']) {
+				let response = await API.post(
+					'keys',
+					JSON.stringify({
+						username: config.get('username'),
+						password: config.get('password'),
+						name,
+						access: {
+							user: {
+								library: true
+							}
+						}
+					})
+				);
+				assert400(response);
+			}
+		});
+		
+		it('should allow creating a key with a legacy automatic name with credentials', async function () {
+			for (let name of automaticNames.filter(name => !name.includes('('))) {
+				let key = await createAutomaticKey(name);
+				let json = await getKeyJSON(key);
+				assert.deepEqual(json.access, { user: { library: true, files: true } });
+				await deleteKey(key);
+			}
+		});
+		
+		for (let name of automaticNames) {
 			it(`shouldn't allow modifying a key named '${name}'`, async function () {
-				let key = await createKey(name);
+				let key = await createAutomaticKey(name);
 				
 				let response = await API.superPut(
 					`keys/${key}`,
@@ -462,7 +566,7 @@ describe('Keys', function () {
 		
 		it("shouldn't allow modifying an automatic key with credentials", async function () {
 			let name = 'Automatic Zotero Client Key (Windows)';
-			let key = await createKey(name);
+			let key = await createAutomaticKey(name);
 			
 			API.useAPIKey('');
 			let response = await API.put(
@@ -559,7 +663,7 @@ describe('Keys', function () {
 		});
 		
 		it('should allow deleting an automatic key', async function () {
-			let key = await createKey('Automatic Zotero Client Key (macOS)');
+			let key = await createAutomaticKey('Automatic Zotero Client Key (macOS)');
 			
 			let response = await API.superDelete(`users/${config.get('userID')}/keys/${key}`);
 			assert204(response);

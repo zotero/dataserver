@@ -176,6 +176,7 @@ class KeysController extends ApiController {
 							$this->e403();
 						}
 						$userID = $this->authenticateKeyJSON($json);
+						$withCredentials = true;
 					}
 					
 					$fields = $this->getFieldsFromJSON($json);
@@ -197,6 +198,19 @@ class KeysController extends ApiController {
 					}
 					
 					$fields = $this->getFieldsFromKeyXML($keyXML);
+				}
+				
+				// Automatic client keys are created by clients -- with credentials, using the
+				// legacy names, or via login sessions -- and can't be created directly
+				if (isset($fields['name']) && Zotero_Keys::isAutomaticClientKeyName($fields['name'])) {
+					$legacyNames = [
+						'Automatic Zotero Client Key',
+						'Automatic Zotero iOS Client Key',
+						'Automatic Zotero Android Client Key'
+					];
+					if (empty($withCredentials) || !in_array($fields['name'], $legacyNames)) {
+						$this->e400("Invalid key name");
+					}
 				}
 				
 				Zotero_DB::beginTransaction();
