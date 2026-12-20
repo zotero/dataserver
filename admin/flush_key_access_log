@@ -1,0 +1,16 @@
+#!/usr/bin/php
+<?php
+// Write buffered key accesses to keyAccessLog
+//
+// Run every minute by cron as the web server user:
+//   * * * * * /path/to/admin/flush_key_access_log
+set_include_path(__DIR__ . "/../include");
+require("header.inc.php");
+
+try {
+	Zotero_KeyAccessLog::flush();
+}
+catch (Exception $e) {
+	error_log("flush_key_access_log: " . $e->getMessage());
+	exit(1);
+}

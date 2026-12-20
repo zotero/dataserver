@@ -625,24 +625,19 @@ class Zotero_Key {
 			return;
 		}
 
-		// Set cache key before the DB write so that rate-limiting still works even if the
-		// write fails or times out -- otherwise failed writes cause every subsequent request
-		// to retry immediately, flooding the master
 		Z_Core::$MC->set($cacheKey, "1", 600);
 
-		try {
-			if ($ip) {
-				$sql = "INSERT INTO keyAccessLog (keyID, ipAddress) VALUES (?, INET_ATON(?)) "
-					. "ON DUPLICATE KEY UPDATE timestamp=NOW()";
-				Zotero_DB::query($sql, [$this->id, $ip], 0, [ 'writeInReadMode' => true ]);
-			}
-			else {
-				Z_Core::logError("Warning: IP address not available for " . $_SERVER['REQUEST_URI']);
-			}
+		if (!$ip) {
+			Z_Core::logError("Warning: IP address not available for " . $_SERVER['REQUEST_URI']);
+			return;
 		}
-		catch (Exception $e) {
-			error_log("WARNING: " . $e);
+		// keyAccessLog.ipAddress only stores IPv4 addresses
+		if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+			return;
 		}
+		
+		// Written to the DB by admin/flush_key_access_log
+		Zotero_KeyAccessLog::append($this->id, $ip);
 	}
 	
 	

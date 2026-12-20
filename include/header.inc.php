@@ -213,7 +213,7 @@ Zotero_DB::addCallback("reset", array(Z_Core::$MC, "reset"));
 
 // Register shutdown handler to commit read snapshot if one was started.
 // The snapshot itself is started after init() in ApiController to avoid
-// trapping writes (e.g., logAccess) that happen during authentication.
+// trapping writes that happen during authentication.
 if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] == 'GET') {
 	register_shutdown_function(function () {
 		Zotero_DB::commitReadSnapshot();

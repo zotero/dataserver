@@ -543,9 +543,9 @@ class ApiController extends Controller {
 			Zotero_DB::close();
 		}
 
-		// Start read snapshot after init so that writes during authentication
-		// (e.g., logAccess) auto-commit instead of being trapped in the snapshot
-		// transaction, which would be lost when close() drops the master connection.
+		// Start read snapshot after init so that writes during authentication auto-commit
+		// instead of being trapped in the snapshot transaction, which would be lost when
+		// close() drops the master connection.
 		if (Zotero_DB::isReadOnly()) {
 			Zotero_DB::beginReadSnapshot();
 		}
@@ -668,6 +668,28 @@ class ApiController extends Controller {
 			]
 		]);
 		$this->end();
+	}
+	
+	
+	/**
+	 * Used for integration tests
+	 *
+	 * Valid only on testing site
+	 */
+	public function testFlushKeyAccessLog() {
+		if (!$this->permissions->isSuper()) {
+			$this->e404();
+		}
+		
+		if (!Z_ENV_TESTING_SITE) {
+			$this->e404();
+		}
+		
+		$this->allowMethods(['POST']);
+		
+		Zotero_KeyAccessLog::flush(true);
+		
+		$this->e204();
 	}
 	
 	

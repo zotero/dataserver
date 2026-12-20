@@ -123,29 +123,50 @@ describe('Keys', function () {
 		assert.notProperty(json, 'recentIPs');
 	});
 
-	it('should include lastUsed after authenticated request', async function () {
-		// Make an authenticated request to trigger logAccess
-		API.useAPIKey(config.get('apiKey'));
-		let response = await API.userGet(config.get('userID'), 'items?limit=1');
-		assert200(response);
-
-		// Get key info with root access -- should now have lastUsed
-		API.useAPIKey('');
-		response = await API.userGet(
-			config.get('userID'),
-			'keys',
-			[],
-			{
-				username: config.get('rootUsername'),
-				password: config.get('rootPassword')
-			}
+	it('should include lastUsed after authenticated request once access log is flushed', async function () {
+		// Use a new key so that the access isn't skipped as already logged
+		let response = await API.superPost(
+			`users/${config.get('userID')}/keys`,
+			JSON.stringify({
+				name: 'Key Access Log Test',
+				access: {
+					user: {
+						library: true
+					}
+				}
+			})
 		);
-		assert200(response);
-		let json = API.getJSONFromResponse(response);
-		let keyObj = json.find(k => k.key === config.get('apiKey'));
-		assert.ok(keyObj, 'API key should be in response');
-		assert.property(keyObj, 'lastUsed');
-		assert.property(keyObj, 'recentIPs');
+		assert201(response);
+		let key = API.getJSONFromResponse(response).key;
+		
+		try {
+			API.useAPIKey(key);
+			response = await API.userGet(config.get('userID'), 'items?limit=1');
+			assert200(response);
+			
+			// The request is buffered locally, not written to the DB
+			API.useAPIKey('');
+			response = await API.superGet(`keys/${key}`);
+			assert200(response);
+			let json = API.getJSONFromResponse(response);
+			assert.notProperty(json, 'lastUsed');
+			assert.notProperty(json, 'recentIPs');
+			
+			response = await API.superPost('test/flushKeyAccessLog', ' ');
+			assert204(response);
+			
+			response = await API.superGet(`keys/${key}`);
+			assert200(response);
+			json = API.getJSONFromResponse(response);
+			assert.property(json, 'lastUsed');
+			assert.lengthOf(json.recentIPs, 1);
+		}
+		finally {
+			API.useAPIKey('');
+			response = await API.superDelete(`users/${config.get('userID')}/keys/${key}`);
+			assert204(response);
+			API.useAPIKey(config.get('apiKey'));
+		}
 	});
 
 	// PHP: testGetKeyInfoWithUser

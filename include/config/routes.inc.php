@@ -139,5 +139,6 @@ $router->map('/tts/credits', ['controller' => 'TTS', 'action' => 'credits']);
 $router->map('/login', ['controller' => 'Api', 'action' => 'noop']);
 
 $router->map('/test/setup', array('controller' => 'Api', 'action' => 'testSetup'));
+$router->map('/test/flushKeyAccessLog', ['controller' => 'Api', 'action' => 'testFlushKeyAccessLog']);
 
 return $router->match($_SERVER['REQUEST_URI']);
