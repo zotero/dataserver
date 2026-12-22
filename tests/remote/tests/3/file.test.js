@@ -1551,6 +1551,7 @@ describe('File', function () {
 		assert.equal(json.links.attachment.type, 'application/json');
 		assert.equal(json.links.attachment.attachmentType, 'application/pdf');
 		assert.equal(json.links.attachment.attachmentSize, size);
+		assert.equal(json.links.attachment.attachmentLinkMode, 'imported_file');
 	});
 
 	// PHP: test_should_include_best_attachment_link_on_parent_for_imported_url
@@ -1643,6 +1644,7 @@ describe('File', function () {
 		assert.equal(json.links.attachment.type, 'application/json');
 		assert.equal(json.links.attachment.attachmentType, 'text/html');
 		assert.notProperty(json.links.attachment, 'attachmentSize');
+		assert.equal(json.links.attachment.attachmentLinkMode, 'imported_url');
 	});
 
 	// PHP: testClientV5ShouldRejectFileSizeMismatch
