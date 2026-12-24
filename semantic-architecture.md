@@ -18,7 +18,8 @@
                                                                       │                          │                                                  │     Missing: extract original   ╶┼── │ ─── GET /{md5} (signed URL) ────▶│ zoterofilestorage │ zotero-sdt │ zotero-embeddings │
       Desktop                                                         │                          │◀────────────── POST /sdt/register ───────────────┼╴      Upload & register SDT     ╶┼── │ ─┐                               └───────────────────┴─────▲──────┴─────────▲─────────┘
 ┌──────────────────┐                                                  ├─────── Embeddings ───────┤                                                  ├────── Embedding generation ──────┤   │  └─ PUT /{md5}/{target}.sdt ───────────────────────────────┘                │
-│ Sync embeddings ╶┼────── GET <userOrGroupPrefix>/embeddings ───────▶│ If generation is behind ┬┼── SQS live / backfill / upgrade (by libraryID) ─▶│ Generate missing embeddings      │   │                                                                             │
+│                  │                                                  │ Redis upgrade candidates │◀──────── POST /embeddings/upgrades/admit ────────┼╴ Spare generation capacity       │   │                                                                             │
+│ Sync embeddings ╶┼────── GET <userOrGroupPrefix>/embeddings ───────▶│ If generation is behind ┬┼─────── SQS live / backfill (by libraryID) ──────▶│ Generate missing embeddings      │   │                                                                             │
 │    Wake sync     │◀───── embeddingsUpdated (via stream-server) ─────┼╴    Publish results     ││◀ POST /embeddings/libraries/{libraryID}/process ─┼╴↻ Send results, get next batch   │   │                                                                             │
 │                  │    ┄┄── Online search, edits or file uploads ───▶┼─────────────────────────┘│                                                  │     Item: reuse or embed         │   │                                                                             │
 │  Get attachment  │                                                  │                          │◀────── POST /embeddings/attachments/lookup ──────┼╴    Attachment: reuse if ready   │   │                                                                             │
@@ -49,7 +50,7 @@
 
 **File uploads.** Uploading a PDF after its metadata has synced can leave the item version unchanged. Dataserver records pending uploads so generation can resume without rescanning the library.
 
-**Generation priority.** The first model requested for a library gets backfill priority, including after purge. Additional models get upgrade priority while another requested model has coverage or its first backfill is underway. If every other covered or backfilling model is retired or its demand expires, the next requested upgrade gets backfill priority. Once a model’s first scan is confirmed, new work goes to live.
+**Generation priority.** Each library/model starts on the backfill FIFO, including after purge. Once its first metadata scan completes, new work goes to the live FIFO.
 
 ### Group libraries
 
@@ -83,7 +84,7 @@ The planned deployment uses a pool of semantic-processor workers, with a load ba
 
 ### Embedding generation
 
-Each worker processes multiple libraries concurrently in 60-second turns, one model per turn. One worker pool takes live work first, then backfills, then upgrades. Each FIFO groups jobs by library, so a library’s live edits can run alongside its model upgrade when capacity allows. At the time limit, the worker finishes its current item. It requeues unfinished work on the same FIFO for any worker to resume, then deletes the current message.
+Each worker processes multiple libraries concurrently in 60-second turns, one model per turn. The pool takes live work first, then backfills. Each FIFO groups jobs by library, so a library’s live edits can run alongside its model upgrade when capacity allows. At the time limit, the worker finishes its current item. It requeues unfinished work on the same FIFO for any worker to resume, then deletes the current message.
 
 Workers process metadata changes, then pending uploads. Replacements that change the attachment MD5 or MIME type get a new item version and need no pending row. While online search is active, each such replacement and the first pending upload per model trigger generation. Desktop sync and online search can retry pending uploads even when metadata coverage is current.
 
@@ -109,24 +110,31 @@ Clients and indexers must keep reading older SDT formats and support new ones be
 
 ## Desktop
 
-Desktop searches locally. Embedding sync continues until disabled or the model retires, even if the user stops searching.
+Desktop searches all libraries locally with one model. Embedding sync continues until disabled or the model retires, even if the user stops searching.
 
 `embeddingsUpdated` tells desktop which library and model changed. Desktop pulls through the highest notified `embeddingsVersion` without renewing demand or requesting generation. It saves item vectors with the feed and downloads attachment embeddings separately.
 
 ### Expected SQLite layout from a sync perspective
 
 ```sql
+CREATE TABLE embeddings.embeddingDevice (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    activeModelVersion INTEGER,
+    preparingModelVersion INTEGER,
+    retired INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE embeddings.embeddingLibraries (
     libraryID INTEGER PRIMARY KEY,
-    lastSemanticSearch INTEGER,
-    activeModelVersion INTEGER,
-    preparingModelVersion INTEGER
+    lastSemanticSearch INTEGER
 );
 
 CREATE TABLE embeddings.libraryEmbeddingModels (
     libraryID INTEGER NOT NULL REFERENCES embeddingLibraries(libraryID) ON DELETE CASCADE,
     modelVersion INTEGER NOT NULL,
     syncedEmbeddingsVersion INTEGER NOT NULL DEFAULT 0, -- Advance after saving the final feed page, without waiting for attachment embedding downloads.
+    requiredLibraryVersion INTEGER, -- Highest synced item version when preparation starts.
+    targetHead INTEGER, -- First publication head covering that version.
     PRIMARY KEY (libraryID, modelVersion)
 );
 
@@ -190,15 +198,25 @@ Clients can call `GET /items/{key}/sdt` independently of embedding generation to
 
 Assuming the new model offers only an incremental improvement and the old model is still good enough, we can upgrade gradually to avoid spikes in compute demand. Making new items searchable quickly takes priority, even on the old model.
 
-On first use, desktop picks the first supported model in `Zotero-Embedding-Models`, which lists covered models first and orders each group newest first. Online search tries advertised models with confirmed coverage first, then active backfills for the library, then the remaining models. Within each group it picks the newest model its workers can serve.
+**First use.** Desktop calls `GET <userOrGroupPrefix>/embeddings` without a model. `Zotero-Embedding-Models` lists advertised models that completed the library’s first scan. Desktop picks the supported model covering the most libraries, newest first on ties. With no coverage it requests the newest compatible model.
 
-When Zotero triggers an upgrade for a library, its next online search starts preparing the new model. The old model continues serving searches and generating embeddings for new items. Once the new index catches up, Dataserver switches the library and queues its old Elasticsearch cache for removal.
+**Online search.** First search tries covered models, then unfinished backfills with retained demand, then the remaining models, newest first within each group. When Zotero triggers a library upgrade, its next search starts preparing the new model. The old model continues serving searches and generating embeddings for new items. Once the new index catches up, Dataserver switches the library and queues its old Elasticsearch cache for removal.
 
-A user can start a library’s upgrade as soon as `Zotero-Embedding-Models` lists a newer model their desktop supports. During sync, `Zotero-Embedding-Upgrade-To` triggers a remote upgrade if it names a newer model the device supports. Desktop requests embeddings for both models and keeps searching with the old one. Each library switches once the new model catches up there and is ready for offline search. Desktop then clears that library’s old embeddings.
+**Automatic desktop upgrades.** A search in any library within seven days makes the device eligible. Desktop includes `maxModelVersion` when syncing its current model. If a library needs the configured upgrade, Dataserver adds the user to a bounded Redis set.
+
+With spare capacity, a worker asks Dataserver to start one user’s upgrade. Dataserver queues backfills for all eligible libraries missing coverage. Each library’s `clientLastDemand` suppresses repeat automatic backfills for 24 hours across devices and group members. A failed send allows immediate retry on a later sync.
+
+On these requests only the configured target can appear above the current model. Desktop starts syncing it once every eligible library lists it. Manual upgrades bypass admission. Once started, preparation continues regardless of activity.
+
+**Switching.** Desktop syncs both models and keeps searching with the old one. It switches once the new model can encode queries locally and each participating library has synced through the first publication head covering its initial item versions. Previously searchable attachments need a result for the same MD5 and any published chunks downloaded. Empty results and published failures count as complete.
+
+Groups joined during preparation sync the new model without delaying the switch. Leaving a group removes it from the readiness check.
+
+**Retirement.** Desktop stops requesting the old model. Inactive devices wait for the next semantic search before requesting a replacement. The old local model remains searchable while supported.
 
 ## Undecided
 
 - Should Dataserver wait briefly for SDT extraction or return `202` and ask the client to retry?
 - What precision should we use for SQL storage and for desktop sync (float16 or float32)?
 - Beyond collection filtering, what do Web Library, mobile, and MCP need from the online search API?
-- When should Zotero trigger a model upgrade for a library?
+- When should Zotero trigger an online search model upgrade for a library?

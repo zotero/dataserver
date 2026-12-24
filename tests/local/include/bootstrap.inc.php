@@ -10,11 +10,12 @@ const TEST_LIVE_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/li
 const TEST_BACKFILL_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/backfill.fifo';
 const TEST_INDEXING_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/indexing.fifo';
 
-const TEST_GENERATION_QUEUES = [
-	1 => TEST_LIVE_QUEUE_URL,
-	2 => TEST_BACKFILL_QUEUE_URL,
-	3 => 'https://sqs.us-east-1.amazonaws.com/123456789012/upgrade.fifo'
-];
+function setTestGenerationQueues($live = TEST_LIVE_QUEUE_URL, $backfill = TEST_BACKFILL_QUEUE_URL) {
+	$previous = [Z_CONFIG::$EMBEDDING_LIVE_QUEUE_URL, Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL];
+	Z_CONFIG::$EMBEDDING_LIVE_QUEUE_URL = $live;
+	Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL = $backfill;
+	return $previous;
+}
 
 function setTestAWSSDK(\Aws\Sdk $sdk) {
 	Z_Core::$AWS = $sdk;

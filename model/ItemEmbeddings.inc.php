@@ -57,16 +57,16 @@ class Zotero_ItemEmbeddings {
 		if (!is_int($version) || !isset(Z_CONFIG::$EMBEDDING_MODELS[$version])) throw new HTTPException('Unsupported embedding model',400);
 	}
 
-	// Callers must validate the model version before reading its definition.
-	public static function getTarget($version) {
-		return ['modelVersion' => $version] + Z_CONFIG::$EMBEDDING_MODELS[$version];
+	public static function parseModelVersion($version): int {
+		if (is_string($version) && preg_match('/^[1-9][0-9]{0,9}$/D', $version)) $version = (int)$version;
+		self::validateModelVersion($version);
+		return $version;
 	}
 
-	// Queued work can outlive its model definition; null tells the worker to discard it.
-	public static function getProcessingTarget($modelVersion) {
+	// Queued work can outlive its model definition.
+	public static function isModelAvailable($modelVersion): bool {
 		if (!is_int($modelVersion) || $modelVersion < 1 || $modelVersion > 4294967295) throw new HTTPException('Invalid model version',400);
-		if (!isset(Z_CONFIG::$EMBEDDING_MODELS[$modelVersion])) return null;
-		return self::getTarget($modelVersion);
+		return isset(Z_CONFIG::$EMBEDDING_MODELS[$modelVersion]);
 	}
 
 	// Use ordinary serialization with a fresh object, avoiding stale fields in the request cache.
@@ -109,21 +109,19 @@ class Zotero_ItemEmbeddings {
 		return Zotero_DB::query($sql . $where, array_merge([$libraryID, $modelVersion], $args), $shard) ?: [];
 	}
 
-	// Distinct publication positions across both tables and all models let one number resume a page.
+	// Items and attachments share the library's publication counter.
 	// kind 0 carries a vector, kind 1 an attachment outcome.
-	public static function publishedPage($libraryID, array $modelVersions, $since, $until, $limit) {
-		if (!$modelVersions) return [];
+	public static function publishedPage($libraryID, $modelVersion, $since, $until, $limit) {
+		if ($since === $until) return [];
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
 		$ranges = [];
 		$args = [];
-		// Bound each table/model range before merging; only its earliest positions can fill this page.
-		foreach ($modelVersions as $modelVersion) {
-			foreach (['itemEmbeddings','itemAttachmentEmbeddings'] as $kind=>$table) {
-				$ranges[] = "(SELECT itemID,modelVersion,embeddingsVersion,$kind AS kind FROM $table "
-					. 'WHERE libraryID=? AND modelVersion=? AND embeddingsVersion>? AND embeddingsVersion<=? '
-					. 'ORDER BY embeddingsVersion LIMIT ' . $limit . ')';
-				array_push($args,$libraryID,$modelVersion,$since,$until);
-			}
+		// Bound each table before merging the two ranges.
+		foreach (['itemEmbeddings','itemAttachmentEmbeddings'] as $kind=>$table) {
+			$ranges[] = "(SELECT itemID,modelVersion,embeddingsVersion,$kind AS kind FROM $table "
+				. 'WHERE libraryID=? AND modelVersion=? AND embeddingsVersion>? AND embeddingsVersion<=? '
+				. 'ORDER BY embeddingsVersion LIMIT ' . $limit . ')';
+			array_push($args,$libraryID,$modelVersion,$since,$until);
 		}
 		// Apply the global limit before loading payloads. LEFT JOINs keep ineligible positions for cursor progress.
 		$sql = 'SELECT P.*,I.libraryID,I.`key`,I.itemTypeID,I.version,E.vector,AE.failureCode,F.storageFileID, '
@@ -141,12 +139,8 @@ class Zotero_ItemEmbeddings {
 
 	// Serves published changes within a fixed upper version for stable client pagination.
 	public static function getChanges($libraryID, array $params, $includeNotes = true) {
-		// HTTP query values are strings; model validation expects an integer.
-		$modelVersion = $params['modelVersion'] ?? null;
-		if (is_string($modelVersion) && preg_match('/^[1-9][0-9]{0,9}$/D', $modelVersion)) $modelVersion = (int) $modelVersion;
-		self::validateModelVersion($modelVersion);
+		$modelVersion = self::parseModelVersion($params['modelVersion'] ?? null);
 		$shardID = Zotero_Shards::getByLibraryID($libraryID);
-		$target = self::getTarget($modelVersion);
 		// Match the unsigned INT range used by publication counters in MySQL.
 		$uint = function ($value) {
 			if (!is_scalar($value) || !preg_match('/^(0|[1-9][0-9]{0,9})$/D', (string) $value)
@@ -158,7 +152,7 @@ class Zotero_ItemEmbeddings {
 		if ($limit < 1 || $limit > self::FEED_MAX_ROWS) throw new HTTPException('Invalid embedding feed limit', 400);
 		// Base64 carries little-endian float32. Desktop may pack it differently for local scoring.
 		// Budget for the encoded vector plus 256 bytes per descriptor to bound the first sync's pages.
-		$vectorBytes = $target['dimensions'] * 4;
+		$vectorBytes = Z_CONFIG::$EMBEDDING_MODELS[$modelVersion]['dimensions'] * 4;
 		$maxRowBytes = 256 + 4 * intdiv($vectorBytes + 2, 3);
 		$limit = min($limit, intdiv(self::FEED_MAX_BYTES - 2, $maxRowBytes));
 		// If unread result 48 is replaced at 51 during a sync capped at 50, this sync omits it.
@@ -180,7 +174,7 @@ class Zotero_ItemEmbeddings {
 		// Include trashed items so restoring them can reuse the same publication. Desktop filters
 		// search hits using current item type, access and trash state, including trashed parents.
 		// Trim the lookahead row before resolving shared attachment artifacts.
-		$rows=self::publishedPage($libraryID,[$modelVersion],$since,$snapshot,$limit+1);
+		$rows=self::publishedPage($libraryID,$modelVersion,$since,$snapshot,$limit+1);
 		$more=count($rows)>$limit;
 		$rows=array_slice($rows,0,$limit);
 		$items=[];
@@ -404,7 +398,7 @@ class Zotero_ItemEmbeddings {
 		$confirmed = false;
 		$shardID = Zotero_LibraryEmbeddingModels::getProcessingShard($libraryID,$modelVersion);
 		if ($shardID === null) return null;
-		$target = self::getTarget($modelVersion);
+		$dimensions = Z_CONFIG::$EMBEDDING_MODELS[$modelVersion]['dimensions'];
 		if (!is_array($items) || count($items) > self::MAX_ITEMS) {
 			throw new HTTPException('Invalid import items', 400);
 		}
@@ -441,7 +435,7 @@ class Zotero_ItemEmbeddings {
 				// An explicit recomputation may replace a vector under the same model and input hash.
 				if (!property_exists($item,'vector')) throw new HTTPException('Missing embedding outcome',400);
 				if (($item->vector === null) !== ($item->inputHash === hash('sha256',''))) throw new HTTPException('Empty input and vector disagree',400);
-				$vectors[$item->itemKey] = $item->vector === null ? null : self::encodeVector($item->vector, $target['dimensions']);
+				$vectors[$item->itemKey] = $item->vector === null ? null : self::encodeVector($item->vector, $dimensions);
 			}
 		}
 		if (Zotero_DB::transactionInProgress()) throw new LogicException('Embedding import must own its transaction');
@@ -567,11 +561,9 @@ class Zotero_ItemEmbeddings {
 		}
 		if ($page->final) {
 			// Every confirmed pass advances SQL coverage. Only the named ES preparation can pin its target.
-			// Promote at the scan's fixed target. Later edits do not postpone live priority.
-			Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=IF(coveredLibraryVersion IS NULL,?,generationPriority),
-				coveredLibraryVersion=GREATEST(IFNULL(coveredLibraryVersion,0),?),
+			Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=GREATEST(IFNULL(coveredLibraryVersion,0),?),
 				indexTargetVersion=IF(indexCacheID=? AND indexSelected IS NULL, COALESCE(indexTargetVersion,?),indexTargetVersion)
-				WHERE libraryID=? AND modelVersion=?',[Zotero_LibraryEmbeddingModels::LIVE,$page->upperVersion,$page->indexCacheID ?? null,$publication,$libraryID,$model],$shard);
+				WHERE libraryID=? AND modelVersion=?',[$page->upperVersion,$page->indexCacheID ?? null,$publication,$libraryID,$model],$shard);
 		}
 		return true;
 	}

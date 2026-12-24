@@ -91,6 +91,8 @@ class Z_CONFIG {
 			'dimensions' => 384,
 		]
 	];
+	// Target model version for automatic desktop upgrades. NULL disables them.
+	public static $EMBEDDING_DESKTOP_UPGRADE_TARGET = null;
 	// Refresh coalesces demand writes. SQL retention runs from the later of desktop and search demand.
 	public static $EMBEDDING_LEASE_REFRESH_SECONDS = 3600;
 	public static $EMBEDDING_SQL_RETENTION_SECONDS = 15552000;
@@ -147,7 +149,8 @@ class Z_CONFIG {
 	public static $CACHE_ENABLED_ITEM_RESPONSE_JSON = true;
 
 	public static $REINDEX_QUEUE_URL = "";
-	public static $SEMANTIC_PROCESSOR_QUEUE_URLS = []; // Generation FIFOs keyed by priority: 1 live, 2 backfill, 3 upgrade
+	public static $EMBEDDING_LIVE_QUEUE_URL = '';
+	public static $EMBEDDING_BACKFILL_QUEUE_URL = '';
 	public static $SEMANTIC_INDEXING_QUEUE_URL = '';
 	public static $SDT_QUEUE_URL = '';
 }

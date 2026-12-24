@@ -102,7 +102,7 @@ class Zotero_SemanticSearch {
 		$shard = Zotero_Shards::getByLibraryID($libraryID);
 		$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard);
 		$row = $rows[$model] ?? null;
-		if (!$row || !isset(Z_CONFIG::$EMBEDDING_MODELS[$model]) || !Zotero_LibraryEmbeddingModels::searchActive($rows,$row)) {
+		if (!$row || !Zotero_LibraryEmbeddingModels::searchActive($rows,$row)) {
 			return ['status'=>'stop'];
 		}
 		return ['status'=>'index','indexCacheID'=>$row['indexCacheID'],'from'=>(int)$row['indexEmbeddingsVersion'],
@@ -133,14 +133,13 @@ class Zotero_SemanticSearch {
 				$preparing = array_filter($rows, fn($r) => !$r['indexSelected'] && $r['indexCacheID'] !== null);
 				$expected = $offer > $model ? [$offer] : [];
 				if (isset(Z_CONFIG::$EMBEDDING_MODELS[$model]) && array_keys($preparing) === $expected
-						&& (int)$current['searchDemand'] > time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS
-						&& (int)$current['generationPriority'] === Zotero_LibraryEmbeddingModels::generationPriority($rows, $model)) {
+						&& (int)$current['searchDemand'] > time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS) {
 					return ['modelVersion'=>$model, 'cacheID'=>$current['indexCacheID']];
 				}
 			}
 			else {
 				// Query readiness belongs to the worker. Never probe while holding the library lock.
-				$candidates = Zotero_LibraryEmbeddingModels::advertisedVersions($rows, preferBackfill: true);
+				$candidates = Zotero_LibraryEmbeddingModels::searchCandidates($rows);
 				foreach ($candidates as $version) {
 					if (self::queryModelReady($version)) {
 						$readyModel = $version;
@@ -160,7 +159,7 @@ class Zotero_SemanticSearch {
 			$head = Zotero_LibraryEmbeddingModels::lockLibrary($libraryID,$shard);
 			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard,true,checkPending: $offer !== null);
 			$current = Zotero_LibraryEmbeddingModels::selected($rows);
-			if (!$current && Zotero_LibraryEmbeddingModels::advertisedVersions($rows, preferBackfill: true) !== $candidates) {
+			if (!$current && Zotero_LibraryEmbeddingModels::searchCandidates($rows) !== $candidates) {
 				// Candidate order changed during the probes. Recheck outside this transaction.
 				Zotero_DB::commit();
 				return null;
@@ -178,38 +177,29 @@ class Zotero_SemanticSearch {
 				$retired[$version] = $row['indexCacheID'];
 				$rows[$version]['indexCacheID'] = null;
 			}
-			$priority = Zotero_LibraryEmbeddingModels::generationPriority($rows, $model);
-			$reprioritized = (int)($rows[$model]['generationPriority'] ?? 0) === Zotero_LibraryEmbeddingModels::UPGRADE
-				&& $priority === Zotero_LibraryEmbeddingModels::BACKFILL;
 			if (!$current) {
 				if (isset($rows[$model])) {
-					Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexSelected=1,indexCacheID=?,indexEmbeddingsVersion=0,indexLastDemand=NOW(),generationPriority=? WHERE libraryID=? AND modelVersion=?',[$cache,$priority,$libraryID,$model],$shard);
+					Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexSelected=1,indexCacheID=?,indexEmbeddingsVersion=0,indexLastDemand=NOW() WHERE libraryID=? AND modelVersion=?',[$cache,$libraryID,$model],$shard);
 				}
 				else {
-					Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,indexSelected,indexCacheID,indexLastDemand,generationPriority) VALUES (?,?,1,?,NOW(),?)',[$libraryID,$model,$cache,$priority],$shard);
+					Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,indexSelected,indexCacheID,indexLastDemand) VALUES (?,?,1,?,NOW())',[$libraryID,$model,$cache],$shard);
 				}
 			}
-			elseif ($renew || (int)$current['generationPriority'] !== $priority) {
-				Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexLastDemand=NOW(),generationPriority=? WHERE libraryID=? AND modelVersion=?',[$priority,$libraryID,$model],$shard);
+			elseif ($renew) {
+				Zotero_DB::query('UPDATE libraryEmbeddingModels SET indexLastDemand=NOW() WHERE libraryID=? AND modelVersion=?',[$libraryID,$model],$shard);
 			}
 			$prepare = null;
 			if ($upgrade !== null) {
 				$candidate = $rows[$upgrade] ?? null;
-				$preparePriority = Zotero_LibraryEmbeddingModels::generationPriority($rows, $upgrade, $priority);
 				if (!isset($candidate['indexCacheID'])) {
 					$id = bin2hex(random_bytes(16));
 					// Metadata coverage can be current while a late upload still needs embeddings.
 					$ready = !empty($candidate['covered']) && !$candidate['hasPending'];
 					$target = $ready ? (int)Zotero_DB::valueQuery(
 						'SELECT embeddingsVersion FROM shardLibraries WHERE libraryID=?',$libraryID,$shard) : null;
-					Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,indexCacheID,indexTargetVersion,generationPriority) VALUES (?,?,?,?,?)
-						ON DUPLICATE KEY UPDATE indexCacheID=?,indexTargetVersion=?,generationPriority=?',[$libraryID,$upgrade,$id,$target,$preparePriority,$id,$target,$preparePriority],$shard);
+					Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,indexCacheID,indexTargetVersion) VALUES (?,?,?,?)
+						ON DUPLICATE KEY UPDATE indexCacheID=?,indexTargetVersion=?',[$libraryID,$upgrade,$id,$target,$id,$target],$shard);
 					if ($target === null) $prepare = $id;
-				}
-				elseif ((int)$candidate['generationPriority'] !== $preparePriority) {
-					Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=? WHERE libraryID=? AND modelVersion=?',
-						[$preparePriority,$libraryID,$upgrade],$shard);
-					if ($candidate['indexTargetVersion'] === null) $prepare = $candidate['indexCacheID'];
 				}
 				elseif ($renew && $candidate['indexTargetVersion'] === null) {
 					// A lost queue hint leaves the same cache available for retry at the next demand refresh.
@@ -225,14 +215,14 @@ class Zotero_SemanticSearch {
 		// Release the library write lock before contacting SQS so a slow send cannot block item saves.
 		foreach ($retired as $version => $id) self::retireCache($libraryID,(int)$version,$id);
 		// Start full scans here. The same search requests incremental work in requestIndexing().
-		if (($cold || $reprioritized) && !isset($rows[$model]['coveredLibraryVersion'])
-				&& Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$model,$priority,0,$head) === 'unavailable') {
+		if ($cold && !isset($rows[$model]['coveredLibraryVersion'])
+				&& Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$model,Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL ?? '',0,$head) === 'unavailable') {
 			// A failed generation send still leaves retained hits available to search.
 			$cache = $current['indexCacheID'] ?? null;
 		}
 		if ($prepare !== null) {
 			// The upgrade pass pins its own publication target for this cache.
-			Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$upgrade,$preparePriority,0,$head,indexCacheID: $prepare);
+			Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$upgrade,Zotero_LibraryEmbeddingModels::generationQueue($candidate),0,$head,indexCacheID: $prepare);
 		}
 		return ['modelVersion'=>$model,'cacheID'=>$cache];
 	}
@@ -303,7 +293,7 @@ class Zotero_SemanticSearch {
 			$rows = Zotero_LibraryEmbeddingModels::rows($libraryID,$shard,true);
 			$old = Zotero_LibraryEmbeddingModels::selected($rows);
 			$new = $rows[$model] ?? null;
-			if (!isset(Z_CONFIG::$EMBEDDING_MODELS[$model]) || !$old || !$new || $new['indexSelected'] || $new['indexCacheID'] !== $cache
+			if (!$old || !$new || $new['indexSelected'] || $new['indexCacheID'] !== $cache
 					|| !Zotero_LibraryEmbeddingModels::searchActive($rows,$new)) { Zotero_DB::commit(); return; }
 			// Use B's fixed baseline target so later edits and uploads cannot postpone the switch.
 			if ($new['indexTargetVersion'] === null || (int)$new['indexEmbeddingsVersion'] < (int)$new['indexTargetVersion']) {
@@ -323,7 +313,7 @@ class Zotero_SemanticSearch {
 
 	public static function requestIndexing($libraryID) {
 		$queue = Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL ?? '';
-		if ($queue === '' && empty(Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS)) return;
+		if ($queue === '' && !Zotero_LibraryEmbeddingModels::generationEnabled()) return;
 		try {
 			self::validateIndexingConfig();
 			$shard = Zotero_Shards::getByLibraryID($libraryID);
@@ -352,7 +342,7 @@ class Zotero_SemanticSearch {
 				if ($covered === null || (!$row['indexSelected'] && $row['indexTargetVersion'] === null)) continue;
 				if ($row['hasPending'] || (!$row['covered'] && Zotero_DB::valueQuery(
 						'SELECT 1 FROM items WHERE libraryID=? AND version>? LIMIT 1',[$libraryID,$covered],$shard))) {
-					Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$target,$row['generationPriority'],(int)$covered,(int)$row['head']);
+					Zotero_LibraryEmbeddingModels::sendProcessingHint($libraryID,$target,Z_CONFIG::$EMBEDDING_LIVE_QUEUE_URL ?? '',(int)$covered,(int)$row['head']);
 				}
 			}
 			if ($queue === '') return;
@@ -457,7 +447,7 @@ class Zotero_SemanticSearch {
 			$head = (int) Zotero_DB::valueQuery('SELECT embeddingsVersion FROM shardLibraries WHERE libraryID=?', $libraryID, $shard);
 			if ($head < $from) throw new HTTPException('Publication rewind requires drained maintenance', 503);
 			if (!$state['selected'] && $state['target'] !== null && $from < $state['target']) $head = min($head,$state['target']);
-			$rows = Zotero_ItemEmbeddings::publishedPage($libraryID, [$model], $from, $head, $limit + 1);
+			$rows = Zotero_ItemEmbeddings::publishedPage($libraryID, $model, $from, $head, $limit + 1);
 			$more = count($rows) > $limit;
 			$rows = array_slice($rows, 0, $limit);
 			// Resolve attachment references in batches. Load full item JSON only as the page fills.
@@ -475,7 +465,6 @@ class Zotero_SemanticSearch {
 			$bytes = self::INDEXING_ENVELOPE_BYTES;
 			$to = $from;
 			foreach ($rows as $row) {
-				$model = (int)$row['modelVersion'];
 				$version = (int)$row['embeddingsVersion'];
 				$isItem = (int)$row['kind'] === 0;
 				$reference = $references[$row['itemID']] ?? null;
@@ -487,7 +476,7 @@ class Zotero_SemanticSearch {
 				$item = ['kind' => $isItem ? 'item' : 'attachment', 'modelVersion' => $model,
 					'itemKey' => $row['key'], 'publicationVersion' => $version];
 				if ($isItem) {
-					$item['vector'] = Zotero_ItemEmbeddings::decodeVector($row['vector'], Zotero_ItemEmbeddings::getTarget($model)['dimensions']);
+					$item['vector'] = Zotero_ItemEmbeddings::decodeVector($row['vector'], Z_CONFIG::$EMBEDDING_MODELS[$model]['dimensions']);
 					if ($item['vector'] !== null) $item['data'] = Zotero_ItemEmbeddings::getItemData($row);
 				}
 				else {

@@ -8,71 +8,73 @@
  * Authorized search    -> indexLastDemand  -> keep the selected and preparing caches warm
  *
  * Devices and group members share demand. One client stopping sync cannot withdraw another's
- * request. Background work never extends either clock.
+ * request. Admission registers new desktop demand. Processing never renews either clock.
  */
 
 class Zotero_LibraryEmbeddingModels {
-	public const LIVE = 1;
-	public const BACKFILL = 2;
-	public const UPGRADE = 3;
-
-	// Rollout can supply one target per library. Until then both sync and search receive no offer.
+	// Online search switches per library. Desktop uses one query model across libraries.
 	public static ?Closure $upgradeOfferForLibrary = null;
 
 	public static function upgradeTarget($libraryID) {
 		if (self::$upgradeOfferForLibrary === null) return null;
-		$version = (self::$upgradeOfferForLibrary)($libraryID);
+		return self::advertisedTarget((self::$upgradeOfferForLibrary)($libraryID));
+	}
+
+	public static function desktopUpgradeTarget() {
+		return self::advertisedTarget(Z_CONFIG::$EMBEDDING_DESKTOP_UPGRADE_TARGET ?? null);
+	}
+
+	private static function advertisedTarget($version) {
 		if (!is_int($version) || !isset(Z_CONFIG::$EMBEDDING_MODELS[$version])) return null;
 		return (Z_CONFIG::$EMBEDDING_MODELS[$version]['advertised'] ?? true) ? $version : null;
 	}
 
-	public static function advertisedVersions($rows, bool $preferBackfill = false) {
+	public static function advertisedVersions() {
 		$versions = array_keys(array_filter(Z_CONFIG::$EMBEDDING_MODELS, fn($model) => $model['advertised'] ?? true));
-		// Zero is confirmed coverage. Later edits do not erase the benefit of a completed first scan.
-		$rank = static function ($version) use ($rows, $preferBackfill) {
-			$row = $rows[$version] ?? null;
-			if (isset($row['coveredLibraryVersion'])) return 2;
-			return (int)($preferBackfill && self::hasActiveBackfill($rows, $row));
-		};
-		usort($versions, static fn($a, $b) => ($rank($b) <=> $rank($a)) ?: ($b <=> $a));
+		rsort($versions);
 		return $versions;
 	}
 
-	public static function validateQueueConfig() {
-		$queues = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS ?? [];
-		$used = array_filter([Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL ?? '', Z_CONFIG::$SDT_QUEUE_URL ?? '']);
-		if ($queues !== [] && (!is_array($queues) || count($queues) !== 3
-				|| !isset($queues[self::LIVE], $queues[self::BACKFILL], $queues[self::UPGRADE]))) {
-			throw new Exception('Configure all three generation FIFOs');
+	public static function coveredVersions($rows, $current = null, $target = null) {
+		// Zero is confirmed coverage. Later edits do not erase the benefit of a completed first scan.
+		return array_values(array_filter(self::advertisedVersions(), static fn($version) =>
+			isset($rows[$version]['coveredLibraryVersion'])
+			&& ($current === null || $version <= $current || $version === $target)));
+	}
+
+	public static function searchCandidates($rows) {
+		$covered = $backfills = $remaining = [];
+		foreach (self::advertisedVersions() as $version) {
+			$row = $rows[$version] ?? null;
+			if (isset($row['coveredLibraryVersion'])) $covered[] = $version;
+			elseif ($row && ($row['clientRetained'] || self::searchActive($rows, $row))) $backfills[] = $version;
+			else $remaining[] = $version;
 		}
-		foreach ($queues as $url) {
+		return array_merge($covered, $backfills, $remaining);
+	}
+
+	public static function generationEnabled() {
+		return !empty(Z_CONFIG::$EMBEDDING_LIVE_QUEUE_URL) || !empty(Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL);
+	}
+
+	public static function validateQueueConfig() {
+		$live = Z_CONFIG::$EMBEDDING_LIVE_QUEUE_URL ?? '';
+		$backfill = Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL ?? '';
+		$used = array_filter([Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL ?? '', Z_CONFIG::$SDT_QUEUE_URL ?? '']);
+		if (($live === '') !== ($backfill === '')) throw new Exception('Configure both generation FIFOs');
+		foreach ([$live, $backfill] as $url) {
+			if ($url === '') continue;
 			if (!is_string($url) || !str_ends_with($url, '.fifo')) throw new Exception('Invalid generation FIFO URL');
 			$used[] = $url;
 		}
 		if (count(array_unique($used)) !== count($used)) throw new Exception('Separate semantic FIFOs required');
 	}
 
-	private static function hasActiveBackfill($rows, $row) {
-		return (int)($row['generationPriority'] ?? 0) === self::BACKFILL
-			&& ($row['clientRetained'] || self::searchActive($rows, $row));
-	}
-
-	// Choose under the library lock so simultaneous requests agree on the first backfill.
-	public static function generationPriority($rows, $model, $servingPriority = null) {
-		$row = $rows[$model] ?? null;
-		if (isset($row['coveredLibraryVersion'])) return (int)($row['generationPriority'] ?? self::LIVE);
-		if (self::hasActiveBackfill($rows, $row)) return self::BACKFILL;
-
-		// The serving model can acquire demand in the same transaction that admits an upgrade.
-		if (in_array($servingPriority, [self::LIVE, self::BACKFILL], true)) return self::UPGRADE;
-		foreach ($rows as $other => $sibling) {
-			if ($other === $model || !isset(Z_CONFIG::$EMBEDDING_MODELS[$other])) continue;
-			if (!$sibling['clientRetained'] && !self::searchActive($rows, $sibling)) continue;
-			if ($sibling['coveredLibraryVersion'] !== null || (int)$sibling['generationPriority'] === self::BACKFILL) {
-				return self::UPGRADE;
-			}
-		}
-		return self::BACKFILL;
+	// A confirmed first scan, even through version zero, makes subsequent edits live.
+	public static function generationQueue($row) {
+		return isset($row['coveredLibraryVersion'])
+			? (Z_CONFIG::$EMBEDDING_LIVE_QUEUE_URL ?? '')
+			: (Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL ?? '');
 	}
 
 	// Bad policy must fail before admitting work or making results eligible for deletion.
@@ -112,7 +114,7 @@ class Zotero_LibraryEmbeddingModels {
 		$sql = 'SELECT M.modelVersion,UNIX_TIMESTAMP(M.clientLastDemand) AS clientDemand, '
 			. ($checkPending ? 'L.version AS head,' . self::pendingUploadsSQL() . ' AS hasPending,' : '')
 			. 'UNIX_TIMESTAMP(M.indexLastDemand) AS searchDemand,M.indexSelected,M.indexCacheID, '
-			. 'M.indexEmbeddingsVersion,M.indexTargetVersion,M.generationPriority,M.coveredLibraryVersion,(M.coveredLibraryVersion=L.version) AS covered,'
+			. 'M.indexEmbeddingsVersion,M.indexTargetVersion,M.coveredLibraryVersion,(M.coveredLibraryVersion=L.version) AS covered,'
 			. '(UNIX_TIMESTAMP(M.clientLastDemand) > UNIX_TIMESTAMP() - ?) AS clientRetained FROM shardLibraries L LEFT JOIN libraryEmbeddingModels M USING (libraryID) '
 			. 'WHERE L.libraryID=? ORDER BY M.modelVersion' . ($locking ? ' FOR SHARE' : '');
 		$rows = Zotero_DB::query($sql, [Z_CONFIG::$EMBEDDING_SQL_RETENTION_SECONDS,$libraryID], $shard);
@@ -146,7 +148,7 @@ class Zotero_LibraryEmbeddingModels {
 	// Admitted work belongs to the library and model, so it can finish after the requester leaves a group.
 	// Feed and search requests still check each caller's access.
 	public static function getProcessingShard($libraryID, $modelVersion) {
-		if (Zotero_ItemEmbeddings::getProcessingTarget($modelVersion) === null) return null;
+		if (!Zotero_ItemEmbeddings::isModelAvailable($modelVersion)) return null;
 		if (!is_int($libraryID) || $libraryID < 1) return null;
 		$ownTransaction = !Zotero_DB::transactionInProgress();
 		$readOnly = Zotero_DB::isReadOnly();
@@ -174,11 +176,10 @@ class Zotero_LibraryEmbeddingModels {
 	// Opted-in desktops request their current model after sync, even without recent searches.
 	// Bounded notification pulls, continuation pages and attachment downloads leave demand unchanged.
 	// Coalesce only timestamp writes. Each initial GET can request work through its observed head.
-	public static function request($libraryID, $modelVersion) {
-		if (Z_CONFIG::$READ_ONLY) return;
+	public static function request($libraryID, $modelVersion, bool $automatic = false): bool {
+		if (Z_CONFIG::$READ_ONLY) return false;
 		if (Zotero_DB::transactionInProgress() || Zotero_DB::isReadSnapshotActive()) throw new LogicException('Registration must own its transaction');
 		Zotero_ItemEmbeddings::validateModelVersion($modelVersion);
-		self::validateDemandConfig();
 		$previous = Zotero_DB::isReadOnly();
 		Zotero_DB::readOnly(false);
 		try {
@@ -187,19 +188,37 @@ class Zotero_LibraryEmbeddingModels {
 			Zotero_DB::beginTransaction();
 			$head = self::lockLibrary($libraryID,$shard);
 			// Read after locking the library. FOR SHARE can deadlock first registrations in other libraries.
-			$rows = self::rows($libraryID, $shard, checkPending: true);
+			$rows = self::rows($libraryID, $shard, checkPending: !$automatic);
 			$row = $rows[$modelVersion] ?? null;
-			$priority = self::generationPriority($rows, $modelVersion);
-			if (!$row) {
-				Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,generationPriority,clientLastDemand)
-					VALUES (?,?,?,NOW())', [$libraryID,$modelVersion,$priority], $shard);
+			// Only automatic upgrades coalesce work across group members. An explicit
+			// request can extend a running backfill past its previously captured head.
+			if ($automatic && !Zotero_EmbeddingUpgrades::needsBackfill($row,time())) {
+				Zotero_DB::commit();
+				return false;
 			}
-			elseif ((int)$row['clientDemand'] <= time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS
-					|| (int)$row['generationPriority'] !== $priority) {
-				Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NOW(),generationPriority=?
-					WHERE libraryID=? AND modelVersion=?', [$priority,$libraryID,$modelVersion], $shard);
+			if (!$row || $automatic || (int)$row['clientDemand'] <= time() - Z_CONFIG::$EMBEDDING_LEASE_REFRESH_SECONDS) {
+				Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,clientLastDemand)
+					VALUES (?,?,NOW()) ON DUPLICATE KEY UPDATE clientLastDemand=NOW()', [$libraryID,$modelVersion], $shard);
+			}
+			if ($automatic) {
+				$registered = Zotero_DB::valueQuery('SELECT clientLastDemand FROM libraryEmbeddingModels
+					WHERE libraryID=? AND modelVersion=?',[$libraryID,$modelVersion],$shard);
 			}
 			Zotero_DB::commit();
+			// A missed upload hint must be recoverable even after metadata coverage catches up.
+			$covered = $row['coveredLibraryVersion'] ?? null;
+			if ($covered !== null && (int)$covered >= $head && !$row['hasPending']) return false;
+			$since = (int)$covered;
+			$status = self::sendProcessingHint($libraryID,$modelVersion,self::generationQueue($row),$since,$head,
+				deduplicationID: "desktop-$libraryID-$modelVersion-$since-$head");
+			if ($automatic && $status === 'unavailable') {
+				// Allow immediate renomination without revoking a running job's demand
+				// or overwriting a newer request or a completed first scan.
+				Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NOW()-INTERVAL ? SECOND
+					WHERE libraryID=? AND modelVersion=? AND coveredLibraryVersion IS NULL AND clientLastDemand=?',
+					[Zotero_EmbeddingUpgrades::RETRY_SECONDS,$libraryID,$modelVersion,$registered], $shard);
+			}
+			return $status === 'queued';
 		}
 		catch (Throwable $e) {
 			if (Zotero_DB::transactionInProgress()) Zotero_DB::rollback();
@@ -208,51 +227,17 @@ class Zotero_LibraryEmbeddingModels {
 		finally {
 			Zotero_DB::readOnly($previous);
 		}
-		// A missed upload hint must be recoverable even after metadata coverage catches up.
-		$covered = $row['coveredLibraryVersion'] ?? null;
-		if ($covered === null || (int)$covered < $head || $row['hasPending']) {
-			$since = (int)$covered;
-			self::sendProcessingHint($libraryID,$modelVersion,$priority,$since,$head,
-				deduplicationID: "desktop-$libraryID-$modelVersion-$since-$head");
-		}
-	}
-
-	// Existing demand rows may predate queue routing. Assign their first hint without renewing demand.
-	private static function assignMissingPriority($libraryID, $model) {
-		$shard = self::findShard($libraryID);
-		if ($shard === false) return null;
-		Zotero_DB::beginTransaction();
-		try {
-			self::lockLibrary($libraryID, $shard);
-			$rows = self::rows($libraryID, $shard, true);
-			$row = $rows[$model] ?? null;
-			$priority = $row['generationPriority'] ?? null;
-			if ($priority === null && $row && ($row['clientRetained'] || self::searchActive($rows, $row))) {
-				$priority = self::generationPriority($rows, $model);
-				Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=? WHERE libraryID=? AND modelVersion=?',
-					[$priority,$libraryID,$model], $shard);
-			}
-			Zotero_DB::commit();
-			return $priority;
-		}
-		catch (Throwable $e) {
-			if (Zotero_DB::transactionInProgress()) Zotero_DB::rollback();
-			throw $e;
-		}
 	}
 
 	// Returns 'queued', 'unavailable', or null when the work is no longer admitted.
-	public static function sendProcessingHint($libraryID, $modelVersion, $priority, $sinceVersion, $upperVersion = null, $indexCacheID = null, $deduplicationID = null) {
+	public static function sendProcessingHint($libraryID, $modelVersion, $queueURL, $sinceVersion, $upperVersion = null, $indexCacheID = null, $deduplicationID = null) {
 		try {
-			if (Zotero_ItemEmbeddings::getProcessingTarget($modelVersion) === null) return null;
+			if (!Zotero_ItemEmbeddings::isModelAvailable($modelVersion)) return null;
 			$body = ['libraryID'=>$libraryID,'modelVersion'=>$modelVersion,'sinceVersion'=>$sinceVersion];
 			if ($upperVersion !== null) $body['upperVersion'] = $upperVersion;
 			if ($indexCacheID !== null) $body['indexCacheID'] = $indexCacheID;
 			self::validateQueueConfig();
-			$priority ??= self::assignMissingPriority($libraryID, $modelVersion);
-			if ($priority === null) return null;
-			$url = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS[$priority] ?? null;
-			Z_SQS::sendFIFO($url,json_encode($body,JSON_THROW_ON_ERROR),$libraryID,$deduplicationID);
+			Z_SQS::sendFIFO($queueURL,json_encode($body,JSON_THROW_ON_ERROR),$libraryID,$deduplicationID);
 			return 'queued';
 		}
 		catch (Throwable $e) {
@@ -266,7 +251,7 @@ class Zotero_LibraryEmbeddingModels {
 	public static function registerUpload($item, $shard, $byItemVersion) {
 		if (!$item->isImportedAttachment()) return [];
 		$libraryID = (int)$item->libraryID;
-		$sql = 'SELECT M.modelVersion,M.generationPriority,M.indexCacheID,M.indexSelected,
+		$sql = 'SELECT M.modelVersion,M.coveredLibraryVersion,M.indexCacheID,M.indexSelected,
 			UNIX_TIMESTAMP(M.indexLastDemand) AS searchDemand,B.itemID,' . self::pendingUploadsSQL() . ' AS hasPending
 			FROM libraryEmbeddingModels M LEFT JOIN itemAttachmentEmbeddings B
 			ON B.itemID=? AND B.modelVersion=M.modelVersion WHERE M.libraryID=?';
@@ -279,7 +264,7 @@ class Zotero_LibraryEmbeddingModels {
 			if (!$byItemVersion) $records[] = [$item->id, $libraryID, $model];
 			// An earlier wakeup drains pending uploads but its version range ends before this edit.
 			if (($byItemVersion || !$row['hasPending']) && self::searchActive($rows, $row)) {
-				$wakeups[$model] = $row['generationPriority'];
+				$wakeups[$model] = self::generationQueue($row);
 			}
 		}
 		if ($records) {
@@ -291,21 +276,21 @@ class Zotero_LibraryEmbeddingModels {
 
 	// Send after the outer commit. An upload during backfill must not restart it from zero.
 	public static function notifyUpload($libraryID, $wakeups) {
-		if (!$wakeups || empty(Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS)) return;
+		if (!$wakeups || !self::generationEnabled()) return;
 		$head = (int)Zotero_Libraries::getUpdatedVersion($libraryID);
-		foreach ($wakeups as $model => $priority) {
-			self::sendProcessingHint($libraryID, $model, $priority, $head-1, $head);
+		foreach ($wakeups as $model => $queue) {
+			self::sendProcessingHint($libraryID, $model, $queue, $head-1, $head);
 		}
 	}
 
 	public static function sourceChanged($libraryID, $sinceVersion, $upperVersion = null) {
-		if (empty(Z_CONFIG::$EMBEDDING_MODELS) || empty(Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS)) return;
+		if (empty(Z_CONFIG::$EMBEDDING_MODELS) || !self::generationEnabled()) return;
 		try {
 			$shard = Zotero_Shards::getByLibraryID($libraryID);
 			$rows = self::rows($libraryID,$shard);
 			foreach ($rows as $model => $row) {
 				if (self::searchActive($rows,$row)) {
-					self::sendProcessingHint($libraryID,$model,$row['generationPriority'],$sinceVersion,$upperVersion);
+					self::sendProcessingHint($libraryID,$model,self::generationQueue($row),$sinceVersion,$upperVersion);
 				}
 			}
 		}
@@ -369,7 +354,7 @@ class Zotero_LibraryEmbeddingModels {
 							[$library,$model],$shard);
 						if ($deleted === $limit) break;
 					}
-					if ($deleted === $limit) Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=NULL,generationPriority=NULL WHERE libraryID=? AND modelVersion=?',[$library,$model],$shard);
+					if ($deleted === $limit) Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=NULL WHERE libraryID=? AND modelVersion=?',[$library,$model],$shard);
 					if ($deleted < $limit) Zotero_DB::query('DELETE FROM libraryEmbeddingModels WHERE libraryID=? AND modelVersion=?',[$library,$model],$shard);
 				}
 			}

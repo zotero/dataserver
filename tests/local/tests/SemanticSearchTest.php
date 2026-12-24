@@ -23,8 +23,10 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->aws = Z_Core::$AWS;
 		setTestAWSSDK($this->mockQueue(function () {}));
 		$this->shard = Zotero_Shards::getByLibraryID(Zotero_Users::getLibraryIDFromUserID($config['userID']));
-		foreach (['SEMANTIC_SEARCH_RETENTION_SECONDS','SEMANTIC_PROCESSOR_QUEUE_URLS','SEMANTIC_INDEXING_QUEUE_URL'] as $name) $this->original[$name] = Z_CONFIG::$$name;
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
+		foreach (['SEMANTIC_SEARCH_RETENTION_SECONDS','EMBEDDING_LIVE_QUEUE_URL','EMBEDDING_BACKFILL_QUEUE_URL',
+				'SEMANTIC_INDEXING_QUEUE_URL','EMBEDDING_DESKTOP_UPGRADE_TARGET'] as $name) $this->original[$name] = Z_CONFIG::$$name;
+		Z_CONFIG::$EMBEDDING_DESKTOP_UPGRADE_TARGET = null;
+		setTestGenerationQueues();
 		Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = '';
 		$this->originalOffer = Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary;
 		Zotero_LibraryEmbeddingModels::$upgradeOfferForLibrary = null;
@@ -250,11 +252,11 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$search = fn() => $backend::search($library,'solar',10);
 		$this->assertTrue($this->finishPass(1));
 		// Keep the search throttle clear until the upload needs a generation hint.
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = [];
+		setTestGenerationQueues('', '');
 		$this->assertTrue($search()['partial']);
 		$this->page(['acknowledgement'=>$batch['acknowledgement']]);
 		$this->assertFalse($search()['partial']);
-		Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
+		setTestGenerationQueues();
 
 		[$id,$hash] = $this->addLateUpload([1]);
 		$this->assertSame(3,$this->discoveryPage(1,0,11)['scanned']);
@@ -295,7 +297,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 	public function testResumingSearchQueuesOneCatchUpAndOneUpgrade() {
 		$library = $this->libraryID;
 		$this->enroll();
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=9,generationPriority=1,
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=9,
 			indexLastDemand=NOW()-INTERVAL 100 DAY WHERE libraryID=? AND indexSelected=1',$library,$this->shard);
 		// Desktop already has partial coverage on the upgrade model.
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=8 WHERE libraryID=? AND modelVersion=2',$library,$this->shard);
@@ -561,7 +563,8 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$model = Z_CONFIG::$EMBEDDING_MODELS[1];
 		Z_CONFIG::$EMBEDDING_MODELS = [2=>$model, 11=>$model, 1=>$model, 12=>['advertised'=>false] + $model];
 		$rows = fn() => Zotero_LibraryEmbeddingModels::rows($library, $this->shard);
-		$this->assertSame([11, 2, 1], Zotero_LibraryEmbeddingModels::advertisedVersions($rows()));
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NULL WHERE libraryID=?',$library,$this->shard);
+		$this->assertSame([], Zotero_LibraryEmbeddingModels::coveredVersions($rows()));
 		$unavailable = new class extends Zotero_SemanticSearch {
 			protected static function http($body) { return []; }
 		};
@@ -575,10 +578,16 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		Z_CONFIG::$EMBEDDING_MODELS[14] = $model;
 		Zotero_LibraryEmbeddingModels::request($library, 14);
 		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=0 WHERE libraryID=? AND modelVersion IN (1,14)', $library, $this->shard);
-		$this->assertSame([14, 1, 11, 2], Zotero_LibraryEmbeddingModels::advertisedVersions($rows()));
+		$this->assertSame([14, 1], Zotero_LibraryEmbeddingModels::coveredVersions($rows()));
+		$this->assertSame([1], Zotero_LibraryEmbeddingModels::coveredVersions($rows(),1));
+		$this->assertSame([14, 1], Zotero_LibraryEmbeddingModels::coveredVersions($rows(),1,14));
+		Z_CONFIG::$EMBEDDING_DESKTOP_UPGRADE_TARGET = 14;
+		$this->assertSame(14, Zotero_LibraryEmbeddingModels::desktopUpgradeTarget());
 		$this->assertSame(11, $this->enroll());
 		$this->assertNull($rows()[14]['indexCacheID']);
+		Z_CONFIG::$EMBEDDING_DESKTOP_UPGRADE_TARGET = 12;
 		$this->offer(14);
+		$this->assertNull(Zotero_LibraryEmbeddingModels::desktopUpgradeTarget());
 		$this->assertNull(Zotero_LibraryEmbeddingModels::upgradeTarget($library + 1));
 		$this->assertSame(14, Zotero_LibraryEmbeddingModels::upgradeTarget($library));
 		$this->assertSame(11, $this->enroll());
@@ -597,8 +606,8 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->offer(4);
 		Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = TEST_INDEXING_QUEUE_URL;
 		Zotero_LibraryEmbeddingModels::request($library,1);
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=1,coveredLibraryVersion=10 WHERE libraryID=? AND modelVersion=2',$library,$shard);
-		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,coveredLibraryVersion,generationPriority) VALUES (?,3,0,1)',$library,$shard);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=10 WHERE libraryID=? AND modelVersion=2',$library,$shard);
+		Zotero_DB::query('INSERT INTO libraryEmbeddingModels (libraryID,modelVersion,coveredLibraryVersion) VALUES (?,3,0)',$library,$shard);
 		$sent = [];
 		setTestAWSSDK($this->mockQueue(function ($command) use (&$sent) {
 			$this->assertFalse(Zotero_DB::transactionInProgress());
@@ -616,9 +625,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame([[3,false],[2,false]], $search::$probes);
 		$rows = Zotero_LibraryEmbeddingModels::rows($library,$shard);
 		$this->assertEquals(1, $rows[2]['indexSelected']);
-		$this->assertEquals(1, $rows[2]['generationPriority']);
-		$this->assertEquals(3, $rows[4]['generationPriority']);
-		$this->assertSame([[TEST_GENERATION_QUEUES[3],4],[Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL,2],[Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL,4]], $sent);
+		$this->assertSame([[TEST_BACKFILL_QUEUE_URL,4],[Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL,2],[Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL,4]], $sent);
 		$this->assertSame(2, $search::recordSearch($library)['modelVersion']);
 		$this->assertCount(2, $search::$probes);
 	}
@@ -627,10 +634,11 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$library = $this->libraryID;
 		Zotero_LibraryEmbeddingModels::request($library,1);
 		Z_CONFIG::$EMBEDDING_MODELS[2]['advertised'] = true;
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET generationPriority=2,clientLastDemand=NOW()-INTERVAL ? SECOND
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET clientLastDemand=NOW()-INTERVAL ? SECOND
 			WHERE libraryID=? AND modelVersion=2',[Z_CONFIG::$EMBEDDING_SQL_RETENTION_SECONDS + 1,$library],$this->shard);
 		$rows = Zotero_LibraryEmbeddingModels::rows($library,$this->shard);
-		$this->assertSame([2,1], Zotero_LibraryEmbeddingModels::advertisedVersions($rows));
+		$this->assertSame([2,1], Zotero_LibraryEmbeddingModels::advertisedVersions());
+		$this->assertSame([1,2], Zotero_LibraryEmbeddingModels::searchCandidates($rows));
 		setTestAWSSDK($this->mockQueue(function ($command) use (&$job) {
 			$job = json_decode($command['MessageBody']);
 		}));
@@ -638,7 +646,7 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame(10,$job->upperVersion);
 	}
 
-	public function testSearchReassignsAnOrphanedUpgradeAndQueuesTheNextModelBelowIt() {
+	public function testSearchAndUpgradeShareTheBackfillQueueUntilCovered() {
 		$library = $this->libraryID;
 		$shard = $this->shard;
 		$jobs = [];
@@ -660,15 +668,15 @@ class SemanticSearchTest extends \PHPUnit\Framework\TestCase {
 		Z_CONFIG::$EMBEDDING_MODELS[3] = Z_CONFIG::$EMBEDDING_MODELS[2];
 		$this->offer(3);
 		$this->assertSame(2,$this->enroll());
-		$this->assertSame([[1,TEST_BACKFILL_QUEUE_URL], [2,TEST_GENERATION_QUEUES[3]],
-			[2,TEST_BACKFILL_QUEUE_URL], [2,TEST_BACKFILL_QUEUE_URL], [3,TEST_GENERATION_QUEUES[3]]], $jobs);
+		$this->assertSame([[1,TEST_BACKFILL_QUEUE_URL], [2,TEST_BACKFILL_QUEUE_URL],
+			[2,TEST_BACKFILL_QUEUE_URL], [3,TEST_BACKFILL_QUEUE_URL]], $jobs);
 	}
 
 	public function testFirstSearchRechecksCoverageAfterAReadinessProbe() {
 		$library = $this->libraryID;
 		$shard = $this->shard;
 		Z_CONFIG::$EMBEDDING_MODELS[2]['advertised'] = true;
-		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=0,generationPriority=1 WHERE libraryID=?',$library,$shard);
+		Zotero_DB::query('UPDATE libraryEmbeddingModels SET coveredLibraryVersion=0 WHERE libraryID=?',$library,$shard);
 		$search = new class extends Zotero_SemanticSearch {
 			public static $duringProbe;
 			protected static function http($body) {

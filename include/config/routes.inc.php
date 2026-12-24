@@ -19,6 +19,7 @@ $router->map('/groups/i:objectGroupID/search', ['controller' => 'SemanticSearch'
 // Semantic processor endpoints use the existing API superuser authentication.
 $router->map('/sdt/lookup', ['controller' => 'Sdt', 'action' => 'lookup']);
 $router->map('/sdt/register', ['controller' => 'Sdt', 'action' => 'register']);
+$router->map('/embeddings/upgrades/admit', ['controller'=>'Embeddings','action'=>'admitUpgrade']);
 $router->map('/embeddings/attachments/lookup', ['controller' => 'Embeddings', 'action' => 'lookupAttachment']);
 $router->map('/embeddings/attachments/register', ['controller' => 'Embeddings', 'action' => 'registerAttachment']);
 $router->map('/embeddings/libraries/i:objectLibraryID/process', ['controller' => 'Embeddings', 'action' => 'process']);

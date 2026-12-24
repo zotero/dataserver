@@ -53,8 +53,7 @@ class Zotero_AttachmentEmbeddings {
 	}
 	// Downloads require a published success for this item, not merely knowledge of a shared hash.
 	public static function getPublishedArtifact($libraryID,$itemKey,$modelVersion) {
-		if (is_string($modelVersion) && preg_match('/^[1-9][0-9]{0,9}$/D',$modelVersion)) $modelVersion=(int)$modelVersion;
-		Zotero_ItemEmbeddings::validateModelVersion($modelVersion);
+		$modelVersion = Zotero_ItemEmbeddings::parseModelVersion($modelVersion);
 		$rows=Zotero_ItemEmbeddings::publishedRows($libraryID,$modelVersion,'chunks',
 			'AND I.`key`=? AND E.failureCode IS NULL',[$itemKey]);
 		if (!$rows) throw new HTTPException('Published attachment embeddings not found',404);
@@ -85,7 +84,7 @@ class Zotero_AttachmentEmbeddings {
 				|| !property_exists($body,'bytes') || ($body->bytes !== null && (!is_int($body->bytes) || $body->bytes < 1))) {
 			throw new HTTPException('Invalid attachment registration',400);
 		}
-		if (Zotero_ItemEmbeddings::getProcessingTarget($body->modelVersion ?? null) === null) return ['status'=>'discarded'];
+		if (!Zotero_ItemEmbeddings::isModelAvailable($body->modelVersion ?? null)) return ['status'=>'discarded'];
 		if (Zotero_DB::transactionInProgress()) throw new LogicException('Attachment registration owns its write');
 		Zotero_DB::query('INSERT INTO attachmentEmbeddings (sourceHash,modelVersion,size) VALUES (?,?,?) '
 			. 'ON DUPLICATE KEY UPDATE sourceHash=attachmentEmbeddings.sourceHash',[$body->sourceHash,$body->modelVersion,$body->bytes]);

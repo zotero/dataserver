@@ -75,8 +75,8 @@ class SdtFilesTest extends \PHPUnit\Framework\TestCase {
 	// Repeating the request can coalesce. Replacing the file must enqueue new work.
 	public function testInteractiveAdmissionUsesStableSourceGroupingAndRejectsSharedQueues() {
 		$queue = Z_CONFIG::$SDT_QUEUE_URL;
-		$background = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS;
 		Z_CONFIG::$SDT_QUEUE_URL = 'https://sqs.us-east-1.amazonaws.com/123456789012/interactive.fifo';
+		$background = setTestGenerationQueues();
 
 		try {
 			$ids = [];
@@ -91,32 +91,42 @@ class SdtFilesTest extends \PHPUnit\Framework\TestCase {
 			}
 			$this->assertSame($ids[0],$ids[1]);
 			$this->assertNotSame($ids[0],$ids[2]);
-			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = TEST_GENERATION_QUEUES;
-			Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS[3] = Z_CONFIG::$SDT_QUEUE_URL;
+			Z_CONFIG::$EMBEDDING_BACKFILL_QUEUE_URL = Z_CONFIG::$SDT_QUEUE_URL;
 			try {
 				Zotero_SdtFiles::requestSDT($this->libraryID,'ABCD2345',$this->sourceHash);
 				$this->fail('Interactive and background queues must differ');
 			}
 			catch (Exception $e) { $this->assertSame('Separate semantic FIFOs required',$e->getMessage()); }
 		}
-		finally { Z_CONFIG::$SDT_QUEUE_URL=$queue; Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS=$background; }
+		finally {
+			Z_CONFIG::$SDT_QUEUE_URL = $queue;
+			setTestGenerationQueues(...$background);
+		}
 	}
 
-	public function testGenerationRequiresThreeDistinctFifos() {
-		$original = Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS;
+	public function testGenerationRequiresTwoDistinctFifos() {
+		$original = setTestGenerationQueues();
+		$indexing = Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL;
 		try {
-			foreach ([[1=>TEST_LIVE_QUEUE_URL], [1=>TEST_BACKFILL_QUEUE_URL] + TEST_GENERATION_QUEUES] as $invalid) {
-				Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = $invalid;
+			Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = TEST_INDEXING_QUEUE_URL;
+			foreach ([
+				[TEST_LIVE_QUEUE_URL, '', 'Configure both generation FIFOs'],
+				['', TEST_BACKFILL_QUEUE_URL, 'Configure both generation FIFOs'],
+				[TEST_LIVE_QUEUE_URL, TEST_LIVE_QUEUE_URL, 'Separate semantic FIFOs required'],
+				[TEST_INDEXING_QUEUE_URL, TEST_BACKFILL_QUEUE_URL, 'Separate semantic FIFOs required']
+			] as [$live, $backfill, $error]) {
+				setTestGenerationQueues($live, $backfill);
 				try {
 					Zotero_LibraryEmbeddingModels::validateQueueConfig();
 					$this->fail('Incomplete or shared generation queues must be rejected');
 				}
-				catch (Exception $e) {
-					$this->assertContains($e->getMessage(), ['Configure all three generation FIFOs','Separate semantic FIFOs required']);
-				}
+				catch (Exception $e) { $this->assertSame($error, $e->getMessage()); }
 			}
 		}
-		finally { Z_CONFIG::$SEMANTIC_PROCESSOR_QUEUE_URLS = $original; }
+		finally {
+			Z_CONFIG::$SEMANTIC_INDEXING_QUEUE_URL = $indexing;
+			setTestGenerationQueues(...$original);
+		}
 	}
 
 	public function testStoredWinnerIsReusableAndSourceIsRechecked() {

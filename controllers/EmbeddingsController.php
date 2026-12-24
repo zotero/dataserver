@@ -12,7 +12,7 @@ class EmbeddingsController extends ApiController {
 
 	public function init($extra) {
 		$attachment = in_array($this->action, ['lookupAttachment', 'registerAttachment'], true);
-		$processor = $attachment || $this->action === 'process';
+		$processor = $attachment || $this->action === 'process' || $this->action === 'admitUpgrade';
 		parent::init($extra);
 		$this->allowMethods($processor ? ['POST'] : ['GET']);
 		if ($processor) {
@@ -110,7 +110,7 @@ class EmbeddingsController extends ApiController {
 			}
 		}
 		Zotero_ItemEmbeddings::validateModelConfig();
-		Zotero_ItemEmbeddings::getProcessingTarget($model); // Even a bare turn close needs a valid model number.
+		Zotero_ItemEmbeddings::isModelAvailable($model); // Even a bare turn close needs a valid model number.
 		$reply = new stdClass;
 		if ($import !== null) {
 			$version = Zotero_ItemEmbeddings::importItems($libraryID,$model,$import->items,$coverage,$confirmed);
@@ -132,26 +132,58 @@ class EmbeddingsController extends ApiController {
 		$this->end();
 	}
 
+	// The worker signals spare capacity. Only Dataserver selects the user and model.
+	public function admitUpgrade() {
+		$body = $this->jsonDecode($this->body);
+		if (!is_object($body) || (array)$body) throw new HTTPException('Expected an empty object',400);
+		echo json_encode(['status'=>Zotero_EmbeddingUpgrades::admit()]);
+		$this->end();
+	}
+
 	// Pages share a fixed publication head so desktop can checkpoint a complete walk.
 	public function changes() {
 		$this->libraryVersion = null;
 		header_remove('Last-Modified-Version');
 		header('Cache-Control: no-store');
 		Zotero_ItemEmbeddings::validateModelConfig();
-		// A desktop requesting a retired model still needs discovery headers on its 400 response.
 		$libraryID = (int)$this->objectLibraryID;
+		$model = $_GET['modelVersion'] ?? null;
+		$max = $_GET['maxModelVersion'] ?? null;
+		foreach ([$model,$max] as $value) {
+			if ($value !== null && (!is_string($value) || !preg_match('/^[1-9][0-9]{0,9}$/D',$value)
+					|| (float)$value > 4294967295)) throw new HTTPException('Invalid embedding model version',400);
+		}
+		$bounded = isset($_GET['untilEmbeddingsVersion']);
+		if (($model === null && ($bounded || $max !== null || isset($_GET['sinceEmbeddingsVersion']) || isset($_GET['limit'])))
+				|| ($bounded && $max !== null)) {
+			throw new HTTPException('Invalid embedding discovery or sync parameters',400);
+		}
+		if ($model !== null && !isset(Z_CONFIG::$EMBEDDING_MODELS[$model])) {
+			// A retired model needs a fallback even when this library has no coverage.
+			header('Zotero-Embedding-Models: ' . implode(', ', Zotero_LibraryEmbeddingModels::advertisedVersions()));
+			throw new HTTPException('Unsupported embedding model',400);
+		}
 		$rows = Zotero_LibraryEmbeddingModels::rows($libraryID, Zotero_Shards::getByLibraryID($libraryID));
-		$advertised = Zotero_LibraryEmbeddingModels::advertisedVersions($rows);
-		header('Zotero-Embedding-Models: ' . implode(', ', $advertised));
-		$offer = Zotero_LibraryEmbeddingModels::upgradeTarget($libraryID);
-		if ($offer !== null) header('Zotero-Embedding-Upgrade-To: ' . $offer);
+		$target = $max !== null ? Zotero_LibraryEmbeddingModels::desktopUpgradeTarget() : null;
+		if ($target !== null && ($target <= (int)$model || $target > (int)$max)) $target = null;
+		// Only a capability-bearing sync can trigger automatic preparation. Exclude
+		// other newer versions even if a group member has already generated them.
+		$versions = Zotero_LibraryEmbeddingModels::coveredVersions($rows, $max !== null ? (int)$model : null, $target);
+		header('Zotero-Embedding-Models: ' . implode(', ', $versions));
+		if ($model === null) {
+			$this->e204();
+			return;
+		}
 		$result = Zotero_ItemEmbeddings::getChanges($libraryID, $_GET,
 			$this->permissions->canAccess($this->objectLibraryID, 'notes'));
 		Zotero_DB::commitReadSnapshot();
-		if (!isset($_GET['untilEmbeddingsVersion'])) {
+		if (!$bounded) {
 			// The version headers describe this snapshot. Generation can target a newer primary head.
 			// A queue failure still permits delivery of this page.
 			Zotero_LibraryEmbeddingModels::request($libraryID,$result['modelVersion']);
+			if ($target !== null) {
+				Zotero_EmbeddingUpgrades::nominate($this->userID,$this->permissions,$target,$rows[$target] ?? null);
+			}
 			// Omitted coverage is unknown. Zero is valid. Other models can advance the head even on an empty feed.
 			// Once the new model covers synced metadata, desktop pins the feed head so later edits cannot delay cutover.
 			// The old model serves until the required results are installed and the new query encoder is ready.
