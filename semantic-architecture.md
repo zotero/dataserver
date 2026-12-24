@@ -43,9 +43,9 @@
 
 ### On-demand embedding generation
 
-**Desktop.** Desktop keeps generation going by calling GET `<userOrGroupPrefix>/embeddings` after each ordinary sync for its chosen libraries and models.
+**Desktop.** Opting in starts embedding sync for all eligible libraries, including groups. After each ordinary sync, desktop calls GET `<userOrGroupPrefix>/embeddings` for its active model and any model being prepared.
 
-**Online search.** Search starts generation and indexing for the library for 90 days.
+**Online search.** Online search keeps generation and indexing active for 90 days after the library’s last search.
 
 **File uploads.** Uploading a PDF after its metadata has synced can leave the item version unchanged. Dataserver records pending uploads so generation can resume without rescanning the library.
 
@@ -109,16 +109,16 @@ Clients and indexers must keep reading older SDT formats and support new ones be
 
 ## Desktop
 
-Desktop searches locally. The first semantic search starts embedding sync for that library on that device. The next searches extend the sync window. During that window, metadata sync, file sync, or `embeddingsUpdated` triggers a pull.
+Desktop searches locally. Embedding sync continues until disabled or the model retires, even if the user stops searching.
 
-Desktop saves item vectors with the feed and downloads missing attachment embeddings separately.
+`embeddingsUpdated` tells desktop which library and model changed. Desktop pulls through the highest notified `embeddingsVersion` without renewing demand or requesting generation. It saves item vectors with the feed and downloads attachment embeddings separately.
 
 ### Expected SQLite layout from a sync perspective
 
 ```sql
 CREATE TABLE embeddings.embeddingLibraries (
     libraryID INTEGER PRIMARY KEY,
-    lastSemanticSearch INTEGER NOT NULL,
+    lastSemanticSearch INTEGER,
     activeModelVersion INTEGER,
     preparingModelVersion INTEGER
 );
@@ -141,6 +141,7 @@ CREATE TABLE embeddings.itemEmbeddingResults (
     sourceHash TEXT, -- Stored file’s MD5 (whole ZIP if packaged). NULL for text items.
     hasChunks INTEGER, -- 1 = published chunks, possibly awaiting download. 0 = successful empty result.
     failureCode INTEGER,
+    pendingDownload INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (libraryID, itemKey, modelVersion),
     FOREIGN KEY (libraryID, modelVersion)
         REFERENCES libraryEmbeddingModels(libraryID, modelVersion) ON DELETE CASCADE
@@ -172,7 +173,7 @@ CREATE TABLE embeddings.attachmentEmbeddingChunks (
 ### Special cases
 
 - **Unsynced text edits.** Desktop accepts newer vectors for regular items, notes, and annotations with unsynced edits. For example, a renamed paper is usually more useful matching its old title than disappearing from search. An empty feed result clears the vector. An omitted item keeps it.
-- **Replaced attachments.** Attachment passages are searchable only while the local file’s MD5 matches the published MD5.
+- **Replaced attachments.** Passages remain searchable without a local file if the synced attachment MD5 matches the publication. A known replacement hides the old passages.
 - **Server-side rewind.** If a library’s `embeddingsVersion` is rolled back, clear that library’s cached embeddings on affected desktops and sync from zero. Reused version numbers can otherwise make stale results look current.
 
 ## Mobile/Web Library/MCP
@@ -197,7 +198,6 @@ A user can start a library’s upgrade as soon as `Zotero-Embedding-Models` list
 
 ## Undecided
 
-- How long after a library’s last semantic search on a device should desktop keep syncing its embeddings?
 - Should Dataserver wait briefly for SDT extraction or return `202` and ask the client to retry?
 - What precision should we use for SQL storage and for desktop sync (float16 or float32)?
 - Beyond collection filtering, what do Web Library, mobile, and MCP need from the online search API?

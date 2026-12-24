@@ -171,11 +171,8 @@ class Zotero_LibraryEmbeddingModels {
 		return $shard;
 	}
 
-	// Actual searches, even offline, start or extend this device's activity window. While active,
-	// one pull loop per library/model handles sync, reconnect and notifications, even with no edits.
-	// With auto-sync off, wait for manual sync or an explicit online action. Disabling search
-	// stops this device's pulls. Deleting its local data is a separate action.
-	// Continuation pages and attachment downloads leave demand unchanged.
+	// Opted-in desktops request their current model after sync, even without recent searches.
+	// Bounded notification pulls, continuation pages and attachment downloads leave demand unchanged.
 	// Coalesce only timestamp writes. Each initial GET can request work through its observed head.
 	public static function request($libraryID, $modelVersion) {
 		if (Z_CONFIG::$READ_ONLY) return;
