@@ -332,6 +332,31 @@ CREATE TABLE `userPublications` (
 
 
 
+-- One outcome per source and extraction target; successful objects are immutable.
+CREATE TABLE `sdtFiles` (
+  `sourceHash` char(32) NOT NULL,
+  `packVersion` int unsigned NOT NULL,
+  `schemaVersion` varchar(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  `processorType` tinyint unsigned NOT NULL,
+  `processorVersion` int unsigned NOT NULL,
+  `size` int unsigned DEFAULT NULL,
+  `failureCode` tinyint unsigned DEFAULT NULL,
+  PRIMARY KEY (`sourceHash`,`packVersion`,`schemaVersion`,`processorType`,`processorVersion`),
+  CONSTRAINT `sdtProcessorType` CHECK (`processorType` > 0),
+  CONSTRAINT `sdtOutcome` CHECK ((`size` IS NOT NULL AND `size` > 0 AND `failureCode` IS NULL)
+    OR (`size` IS NULL AND `failureCode` > 0 AND `failureCode` IS NOT NULL))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+-- First registered result per source/model.
+CREATE TABLE `attachmentEmbeddings` (
+  `sourceHash` char(32) NOT NULL,
+  `modelVersion` int unsigned NOT NULL,
+  `size` bigint unsigned DEFAULT NULL, -- NULL means a successful empty result. A missing row means no registered result.
+  PRIMARY KEY (`sourceHash`,`modelVersion`),
+  CONSTRAINT `attachmentEmbeddingSize` CHECK (`size` IS NULL OR `size` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+
 ALTER TABLE `baseFieldMappings`
   ADD CONSTRAINT `baseFieldMappings_ibfk_1` FOREIGN KEY (`itemTypeID`) REFERENCES `itemTypes` (`itemTypeID`),
   ADD CONSTRAINT `baseFieldMappings_ibfk_2` FOREIGN KEY (`baseFieldID`) REFERENCES `fields` (`fieldID`),

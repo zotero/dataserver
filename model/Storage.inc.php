@@ -71,13 +71,14 @@ class Zotero_Storage {
 		}
 	}
 	
-	public static function getDownloadURL(Zotero_Item $item, $ttl=60) {
+	public static function getDownloadURL(Zotero_Item $item, $ttl=60, $expectedHash=null) {
 		if (!$item->isAttachment()) {
 			throw new Exception("Item $item->id is not an attachment");
 		}
 		
 		$info = self::getLocalFileItemInfo($item);
-		if (!$info) {
+		// A worker may have looked up the attachment just before a file replacement.
+		if (!$info || ($expectedHash !== null && strtolower($info['hash']) !== $expectedHash)) {
 			return false;
 		}
 		
@@ -677,6 +678,7 @@ class Zotero_Storage {
 		}
 		
 		Zotero_DB::beginTransaction();
+		$shardID = Zotero_Shards::getByLibraryID($item->libraryID);
 
 		// Write to master first so that if the master connection dies, we haven't
 		// written to the shard yet. A storageFileLibraries row without a
@@ -685,7 +687,14 @@ class Zotero_Storage {
 		self::addFileLibraryReference($storageFileID, $item->libraryID);
 		self::updateLastAdded($storageFileID);
 
+		// Lock on the first shard read even if the original version is cached.
+		// An earlier snapshot can miss a concurrent replacement or pending upload.
+		if ($item->isImportedAttachment()
+				&& Zotero_Libraries::getVersion($item->libraryID, forUpdate: true) === false) {
+			throw new HTTPException('Library not on expected shard', 503);
+		}
 		Zotero_Libraries::updateVersionAndTimestamp($item->libraryID);
+		$byItemVersion = Zotero_ItemEmbeddings::invalidateForUpload($item, $storageFileID, $info, $shardID);
 		
 		// 4.0 client doesn't set filename for ZIP files
 		if (!$info->zip || !empty($info->itemFilename)) {
@@ -717,9 +726,11 @@ class Zotero_Storage {
 			],
 			Zotero_Shards::getByLibraryID($item->libraryID)
 		);
+		$wakeups = Zotero_LibraryEmbeddingModels::registerUpload($item, $shardID, $byItemVersion);
 		self::clearUserUsage(Zotero_Libraries::getOwner($item->libraryID));
 
 		Zotero_DB::commit();
+		return $wakeups;
 	}
 	
 	
@@ -737,7 +748,9 @@ class Zotero_Storage {
 		Zotero_DB::beginTransaction();
 		
 		$sql = "DELETE FROM storageFileItems WHERE itemID=?";
-		Zotero_DB::query($sql, $itemID, $shardID);
+		if (Zotero_DB::query($sql, $itemID, $shardID)) {
+			Zotero_SemanticSearch::queueRefresh($libraryID, [$item->key]);
+		}
 		
 		self::clearUserUsage(Zotero_Libraries::getOwner($libraryID));
 		self::deleteFileLibraryReference($storageFileID, $libraryID);

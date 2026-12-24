@@ -1184,7 +1184,10 @@ class Zotero_Item extends Zotero_DataObject {
 				if ($deleteFromLog) {
 					$sql = "DELETE FROM syncDeleteLogKeys "
 						. "WHERE libraryID=? AND objectType='item' AND `key`=?";
-					Zotero_DB::query($sql, [$this->_libraryID, $key], $shardID);
+					if (Zotero_DB::query($sql, [$this->_libraryID, $key], $shardID)) {
+						// Refresh a reused key because Elasticsearch may still hold hits for the deleted item.
+						Zotero_SemanticSearch::queueRefresh($this->_libraryID, [$key]);
+					}
 				}
 				
 				// Group item data
@@ -2438,6 +2441,10 @@ class Zotero_Item extends Zotero_DataObject {
 				}
 			}
 			
+			if (!$isNew) {
+				// A rolled-back edit must also roll back its embedding recheck.
+				Zotero_ItemEmbeddings::invalidateForItemSave($this, $this->changed, $shardID);
+			}
 			Zotero_DB::commit();
 		}
 		

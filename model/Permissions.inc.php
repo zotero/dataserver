@@ -111,6 +111,12 @@ class Zotero_Permissions {
 	}
 	
 	
+	// An account-wide request requires the personal library and the all-groups grant.
+	public function hasAllLibraryAccess() {
+		return !empty($this->permissions[0]['library'])
+			&& !empty($this->permissions[Zotero_Users::getLibraryIDFromUserID($this->userID)]['files']);
+	}
+
 	public function canAccessObject(Zotero_DataObject $obj) {
 		if ($obj instanceof Zotero_Item && $this->publications && $obj->inPublications) {
 			return true;

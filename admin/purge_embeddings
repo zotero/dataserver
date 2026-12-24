@@ -1,0 +1,17 @@
+#!/usr/bin/env php
+<?php
+
+/** Runs one shard's bounded retention sweep. Schedule shards separately and resume at the printed position. */
+// Stagger daily runs across shards. The bounded deletes require row-based or mixed binary logging.
+set_include_path(__DIR__ . '/../include' . PATH_SEPARATOR . get_include_path());
+require_once 'header.inc.php';
+if (!in_array($argc,[2,4,5],true) || array_filter(array_slice($argv,1),fn($n)=>!ctype_digit($n))) {
+	fwrite(STDERR,"Usage: php admin/purge_embeddings shardID [afterLibraryID afterModelVersion [limit]]\n"); exit(1);
+}
+$shard = (int)$argv[1];
+$after = [(int)($argv[2] ?? 0),(int)($argv[3] ?? 0)];
+do {
+	$result = Zotero_LibraryEmbeddingModels::purge($shard,$after,(int)($argv[4] ?? 100));
+	echo json_encode($result,JSON_THROW_ON_ERROR) . "\n";
+	$after = $result['after'];
+} while ($after !== null);

@@ -240,8 +240,11 @@ class Zotero_Shards {
 		
 		Zotero_DB::query("SET foreign_key_checks=0", false, $newShardID);
 		
+		// Move semantic results, demand and both clocks together. A drained move preserves client
+		// cursors and the ES cache ID because the library keeps its identity on the new shard.
 		$tables = array(
 			'shardLibraries',
+			'libraryEmbeddingModels',
 			'collections',
 			'creators',
 			'items',
@@ -256,6 +259,7 @@ class Zotero_Shards {
 			'itemAttachments',
 			'itemCreators',
 			'itemData',
+			'itemEmbeddings',
 			'itemNotes',
 			'itemRelated',
 			'itemSortFields',
@@ -264,6 +268,7 @@ class Zotero_Shards {
 			'publicationsItems',
 			'savedSearchConditions',
 			'storageFileItems',
+			'itemAttachmentEmbeddings',
 			'syncDeleteLogIDs',
 			'syncDeleteLogKeys'
 		);
@@ -278,9 +283,12 @@ class Zotero_Shards {
 				case 'collections':
 				case 'creators':
 				case 'items':
+				case 'itemEmbeddings':
+				case 'itemAttachmentEmbeddings':
 				case 'relations':
 				case 'savedSearches':
 				case 'settings':
+				case 'libraryEmbeddingModels':
 				case 'shardLibraries':
 				case 'syncDeleteLogIDs':
 				case 'syncDeleteLogKeys':

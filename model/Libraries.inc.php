@@ -299,11 +299,14 @@ class Zotero_Libraries {
 	/**
 	 * Get library version from the database
 	 */
-	public static function getVersion($libraryID) {
+	public static function getVersion($libraryID, $forUpdate = false) {
 		// Default empty library
 		if ($libraryID === 0) return 0;
 		
 		$sql = "SELECT version FROM shardLibraries WHERE libraryID=?";
+		if ($forUpdate) {
+			$sql .= " FOR UPDATE";
+		}
 		$version = Zotero_DB::valueQuery(
 			$sql, $libraryID, Zotero_Shards::getByLibraryID($libraryID)
 		);
@@ -526,6 +529,11 @@ class Zotero_Libraries {
 		
 		$shardID = Zotero_Shards::getByLibraryID($libraryID);
 		
+		// Match ordinary writes: lock the library before deleting its rows to avoid
+		// deadlocks with writers that already hold the library lock.
+		Zotero_DB::valueQuery(
+			"SELECT libraryID FROM shardLibraries WHERE libraryID=? FOR UPDATE", $libraryID, $shardID
+		);
 		self::deleteCachedData($libraryID);
 		
 		// Because of the foreign key constraint on the itemID, delete MySQL full-text rows
@@ -581,6 +589,7 @@ class Zotero_Libraries {
 		self::updateVersionAndTimestamp($libraryID);
 		
 		Zotero_Notifier::trigger("clear", "library", $libraryID);
+		Zotero_SemanticSearch::queueRefresh($libraryID);
 		
 		Zotero_DB::commit();
 	}

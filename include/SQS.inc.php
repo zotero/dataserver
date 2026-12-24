@@ -25,6 +25,27 @@
 */
 
 class Z_SQS {
+	const QUEUE_TIMEOUT_SECONDS = 1.0;
+
+	// A MessageId lets the sender hand off work. The receiver must still tolerate redelivery.
+	public static function sendFIFO($queueURL, $message, $groupID, $deduplicationID = null) {
+		if (!is_string($queueURL) || substr($queueURL, -5) !== '.fifo') {
+			throw new Exception('Invalid FIFO queue URL');
+		}
+		Z_Core::debug("Sending SQS message to $queueURL", 4);
+		self::load();
+		$result = self::$sqs->sendMessage([
+			'QueueUrl' => $queueURL,
+			'MessageBody' => $message,
+			'MessageGroupId' => (string) $groupID,
+			'MessageDeduplicationId' => $deduplicationID ?? bin2hex(random_bytes(16)),
+			'@retries' => 0,
+			'@http' => ['timeout' => self::QUEUE_TIMEOUT_SECONDS, 'connect_timeout' => self::QUEUE_TIMEOUT_SECONDS]
+		]);
+		if (empty($result['MessageId'])) throw new Exception('Unconfirmed FIFO send');
+	}
+
+
 	private static $sqs;
 	
 	public static function send($queueURL, $message) {
