@@ -89,7 +89,7 @@ Workers process metadata changes, then pending uploads. Replacements that change
 
 Regular items, notes, and annotations get one vector each for nonempty input. Oversized text is truncated before embedding. Unchanged input reuses its vector when available. Attachments get one vector per SDT chunk. Each library adopts shared attachment embeddings on its own turn. A successful empty result needs no S3 file.
 
-On `POST /embeddings/libraries/{libraryID}/process`, Dataserver publishes a result only if it still matches the item. Generation advances only through confirmed results, including published file failures. A service failure leaves the attachment pending for retry while the worker continues with later uploads.
+On `POST /embeddings/libraries/{libraryID}/process`, Dataserver publishes a result only if it still matches the item. Generation advances only through confirmed results, including published file failures. A later scan revisits a published file failure only when a shared success is available. A service failure leaves the attachment pending for retry while the worker continues with later uploads.
 
 ### Indexing
 

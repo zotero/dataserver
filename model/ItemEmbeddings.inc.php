@@ -338,7 +338,7 @@ class Zotero_ItemEmbeddings {
 			}
 			// Limit the source page before joining its one-to-one bindings; eligibility must not change scan progress.
 			$sql = 'SELECT I.*,E.checkedItemVersion,E.embeddingsVersion,HEX(E.inputHash) AS inputHash,'
-				. 'F.itemID AS storedAttachment,AE.embeddingsVersion AS published,AE.failureCode FROM ('
+				. 'F.storageFileID,AE.embeddingsVersion AS published,AE.failureCode FROM ('
 				. $sql . ' ORDER BY I.version,I.itemID LIMIT ' . ($body->scanLimit+1) . ') I '
 				. 'LEFT JOIN itemEmbeddings E ON E.itemID=I.itemID AND E.modelVersion=? '
 				. "LEFT JOIN itemAttachments A ON A.itemID=I.itemID AND A.linkMode IN ('IMPORTED_FILE','IMPORTED_URL') "
@@ -348,6 +348,10 @@ class Zotero_ItemEmbeddings {
 			$rows = Zotero_DB::query($sql,array_merge($args,[$model,$model]),$shard) ?: [];
 			$more = count($rows) > $body->scanLimit;
 			$rows = array_slice($rows,0,$body->scanLimit);
+			// Repeated scans can revisit the same failed files many times. Check master once
+			// per page so the worker only sees them again when it can adopt a shared result.
+			$failed = array_filter($rows, fn($row) => $row['failureCode'] !== null && $row['storageFileID'] !== null);
+			$completed = Zotero_AttachmentEmbeddings::completedFiles($failed, $model);
 			$attachmentType = Zotero_ItemTypes::getID('attachment');
 			$items = [];
 			$bytes = 512; // Reserve response fields and the continuation cursor.
@@ -358,9 +362,8 @@ class Zotero_ItemEmbeddings {
 			foreach ($rows as $row) {
 				$position = [(int) $row['version'],(string) $row['itemID']];
 				$item = null;
-				if ((int)$row['itemTypeID'] === $attachmentType && $row['storedAttachment'] !== null
-						&& ($row['published'] === null || $row['failureCode'] !== null)) {
-					// A published file failure counts toward coverage. A later pass can find and adopt a shared success.
+				if ((int)$row['itemTypeID'] === $attachmentType && $row['storageFileID'] !== null
+						&& ($row['published'] === null || ($row['failureCode'] !== null && isset($completed[$row['storageFileID']])))) {
 					$item = ['kind'=>'attachment','itemKey'=>$row['key'],'position'=>$position];
 				}
 				elseif ($body->regularItems && (int)$row['itemTypeID'] !== $attachmentType && $row['checkedItemVersion'] === null) {

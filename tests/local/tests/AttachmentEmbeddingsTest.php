@@ -625,8 +625,16 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertIsInt($this->publishFailure(17));
 		$this->assertSame(2,$this->head());
 		$this->assertSame(0,(int)Zotero_DB::valueQuery('SELECT COUNT(*) FROM attachmentEmbeddings WHERE sourceHash=?',$this->sourceHash));
+		$page = $this->work($this->libraries[0]);
+		$this->assertSame([], $page['items']);
+		$this->assertSame(1, $page['scanned']);
+		$this->assertTrue($page['canConfirm']);
+		$this->assertNull($page['nextCursor']);
+		$this->assertSame(['ABCD2345'], $this->discover(1));
 		$this->register($this->candidate(),null);
+		$this->assertSame(['ABCD2345'], $this->discover());
 		$this->assertIsInt($this->adopt());
+		$this->assertSame([], $this->discover());
 		$this->assertNull($this->publishFailure(255));
 		$this->assertSame(3,$this->head());
 		$feed=Zotero_ItemEmbeddings::getChanges($this->libraries[0],['modelVersion'=>1,'sinceEmbeddingsVersion'=>2]);
@@ -645,7 +653,9 @@ class AttachmentEmbeddingsTest extends \PHPUnit\Framework\TestCase {
 		$this->assertSame(['kind'=>'attachment','itemKey'=>'ABCD2345','embeddingsVersion'=>1,
 			'sourceHash'=>$this->sourceHash,'failureCode'=>1],$feed['items'][0]);
 		$this->assertIsInt($this->publishFailure(2));
+		$this->assertSame([], $this->discover());
 		$this->register($this->candidate());
+		$this->assertSame(['ABCD2345'], $this->discover());
 		$this->assertIsInt($this->adopt());
 		$this->assertSame(3,$this->head());
 	}

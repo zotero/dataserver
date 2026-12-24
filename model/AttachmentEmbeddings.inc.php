@@ -23,6 +23,11 @@ class Zotero_AttachmentEmbeddings {
 			.'WHERE F.storageFileID IN ('.implode(',',array_fill(0,count($ids),'?')).')',array_merge([$modelVersion],$ids));
 		return array_column($files,null,'storageFileID');
 	}
+	// Only a registered success can replace a published failure during an ordinary scan.
+	// Empty successes have a source hash too, even though they have no S3 object.
+	public static function completedFiles($rows, $modelVersion) {
+		return array_filter(self::files($rows, $modelVersion), fn($file) => $file['sourceHash'] !== null);
+	}
 	// A registered NULL size is a successful empty result. A missing registry row for a
 	// published success is an error. Treating it as empty would tell consumers to drop valid data.
 	public static function publishedReferences($rows,$modelVersion) {
