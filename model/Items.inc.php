@@ -684,8 +684,11 @@ class Zotero_Items {
 	 *
 	 * @param Zotero_Item[] $items - Unmodified items, from one or more libraries
 	 * @param array $requestParams
+	 * @param Zotero_Permissions $permissions
 	 */
-	public static function preloadResponseData(array $items, array $requestParams) {
+	public static function preloadResponseData(
+		array $items, array $requestParams, Zotero_Permissions $permissions
+	) {
 		$byLibrary = [];
 		foreach ($items as $item) {
 			$byLibrary[$item->libraryID][$item->id] = $item;
@@ -696,7 +699,7 @@ class Zotero_Items {
 				continue;
 			}
 			foreach (array_chunk($libraryItems, 100, true) as $chunk) {
-				self::preloadResponseDataForLibrary($libraryID, $chunk, $requestParams);
+				self::preloadResponseDataForLibrary($libraryID, $chunk, $requestParams, $permissions);
 			}
 		}
 	}
@@ -706,8 +709,11 @@ class Zotero_Items {
 	 * @param int $libraryID
 	 * @param Zotero_Item[] $items - Items keyed by itemID
 	 * @param array $requestParams
+	 * @param Zotero_Permissions $permissions
 	 */
-	private static function preloadResponseDataForLibrary($libraryID, array $items, array $requestParams) {
+	private static function preloadResponseDataForLibrary(
+		$libraryID, array $items, array $requestParams, Zotero_Permissions $permissions
+	) {
 		$shardID = Zotero_Shards::getByLibraryID($libraryID);
 		
 		// Run a query on the shard with '%s' replaced by a comma-separated list of the given itemIDs
@@ -755,9 +761,9 @@ class Zotero_Items {
 		unset($fields);
 		
 		// Attachment properties and parent items
-		$sql = "SELECT " . Zotero_Item::getDBRowColumns('itemAttachments')
+		$attachmentSQL = "SELECT " . Zotero_Item::getDBRowColumns('itemAttachments')
 			. " FROM itemAttachments WHERE itemID IN (%s)";
-		foreach ($query($sql, $attachmentIDs) as $row) {
+		foreach ($query($attachmentSQL, $attachmentIDs) as $row) {
 			$items[$row['itemID']]->setPreloadedData('itemAttachments', $row);
 		}
 		foreach ($query("SELECT itemID, sourceItemID FROM itemNotes WHERE itemID IN (%s)", $noteIDs) as $row) {
@@ -766,6 +772,37 @@ class Zotero_Items {
 		$sql = "SELECT itemID, parentItemID FROM itemAnnotations WHERE itemID IN (%s)";
 		foreach ($query($sql, $annotationIDs) as $row) {
 			$items[$row['itemID']]->setPreloadedData('source', $row['parentItemID']);
+		}
+		
+		// Best attachments and file info, if the response will include links to files
+		//
+		// Keep this check in sync with Zotero_Item::getUncachedResponseProps()
+		if (!empty($requestParams['publications']) || $permissions->canAccess($libraryID, 'files')) {
+			$fileItems = array_intersect_key($items, array_flip($attachmentIDs));
+			if ($regularItemIDs) {
+				$bestIDs = array_map(function ($ids) {
+					return $ids[0];
+				}, self::getBestAttachmentIDs($libraryID, $regularItemIDs));
+				$best = [];
+				foreach ($bestIDs ? self::get($libraryID, array_values($bestIDs)) : [] as $item) {
+					$best[$item->id] = $item;
+				}
+				foreach ($query($attachmentSQL, array_keys(array_diff_key($best, $items))) as $row) {
+					$best[$row['itemID']]->setPreloadedData('itemAttachments', $row);
+				}
+				foreach ($regularItemIDs as $itemID) {
+					$items[$itemID]->setPreloadedData('bestAttachment', $best[$bestIDs[$itemID] ?? 0] ?? false);
+				}
+				$fileItems += $best;
+			}
+			
+			$fileItems = array_filter($fileItems, function ($item) {
+				return $item->isStoredFileAttachment();
+			});
+			$files = Zotero_Storage::getFilesByItemIDs($libraryID, array_keys($fileItems));
+			foreach ($fileItems as $itemID => $item) {
+				$item->setPreloadedData('storageFile', $files[$itemID] ?? false);
+			}
 		}
 		
 		// The rest isn't used for publications endpoints
@@ -876,6 +913,53 @@ class Zotero_Items {
 		foreach ($data as $itemID => $itemRelations) {
 			$items[$itemID]->setPreloadedData('relations', $itemRelations);
 		}
+	}
+	
+	
+	/**
+	 * Get ids of the stored-file attachments of regular items, with the best attachment first
+	 *
+	 * Attachments are in the following order: PDFs with the same URL as the parent item, other PDFs,
+	 * non-PDFs with the same URL as the parent item, other non-PDFs. Older attachments are first
+	 * within each group.
+	 *
+	 * Unlike the client, this doesn't include linked-file attachments.
+	 *
+	 * @param int $libraryID
+	 * @param int[] $parentItemIDs
+	 * @return array - Arrays of attachment itemIDs, keyed by parent itemID. Parent items without
+	 *     attachments aren't included.
+	 */
+	public static function getBestAttachmentIDs($libraryID, array $parentItemIDs) {
+		if (!$parentItemIDs) {
+			return [];
+		}
+		
+		$urlFieldID = Zotero_ItemFields::getID('url');
+		$linkedURLLinkMode = Zotero_Attachments::linkModeNameToNumber('linked_url') + 1;
+		$linkedFileLinkMode = Zotero_Attachments::linkModeNameToNumber('linked_file') + 1;
+		
+		$sql = "SELECT IA.sourceItemID, IA.itemID FROM itemAttachments IA "
+			. "JOIN items I ON (I.itemID=IA.itemID) "
+			. "LEFT JOIN itemData ID ON (ID.itemID=IA.itemID AND ID.fieldID=$urlFieldID) "
+			. "LEFT JOIN itemData PD ON (PD.itemID=IA.sourceItemID AND PD.fieldID=$urlFieldID) "
+			. "WHERE IA.sourceItemID IN (" . implode(',', array_fill(0, sizeOf($parentItemIDs), '?')) . ") "
+			. "AND IA.linkMode NOT IN ($linkedURLLinkMode, $linkedFileLinkMode) "
+			. "AND IA.itemID NOT IN (SELECT itemID FROM deletedItems) "
+			. "ORDER BY IA.sourceItemID, IA.mimeType='application/pdf' DESC, "
+			. "ID.value=COALESCE(PD.value, '') DESC, I.dateAdded, IA.itemID";
+		$rows = Zotero_DB::query(
+			$sql,
+			array_values($parentItemIDs),
+			Zotero_Shards::getByLibraryID($libraryID),
+			// The SQL varies with the number of ids, so keep the statement only for single items
+			['cache' => sizeOf($parentItemIDs) == 1]
+		);
+		$itemIDs = [];
+		foreach ($rows ?: [] as $row) {
+			$itemIDs[$row['sourceItemID']][] = $row['itemID'];
+		}
+		return $itemIDs;
 	}
 	
 	

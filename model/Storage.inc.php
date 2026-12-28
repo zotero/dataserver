@@ -49,15 +49,13 @@ class Zotero_Storage {
 		if (!$item->isAttachment() || !$item->isStoredFileAttachment()) {
 			return false;
 		}
-		$sql = "SELECT storageFileID FROM storageFileItems WHERE itemID=?";
-		$storageFileID = Zotero_DB::valueQuery($sql, $item->id, Zotero_Shards::getByLibraryID($item->libraryID));
-		if (!$storageFileID) {
+		$info = $item->getStorageFile();
+		if ($info === false) {
 			return false;
 		}
 		
 		$url = Zotero_API::getItemURI($item) . "/file/view";
-		$info = self::getFileInfoByID($storageFileID);
-		if ($info['zip']) {
+		if (!empty($info['zip'])) {
 			return array(
 				'url' => $url
 			);
@@ -65,11 +63,51 @@ class Zotero_Storage {
 		else {
 			return array(
 				'url' => $url,
-				'filename' => $info['filename'],
-				'size' => $info['size']
+				'filename' => $info['filename'] ?? null,
+				'size' => $info['size'] ?? null
 			);
 		}
 	}
+	
+	
+	/**
+	 * Get the storageFiles rows for the files associated with attachments
+	 *
+	 * @param int $libraryID
+	 * @param int[] $itemIDs
+	 * @return array[] - Rows keyed by itemID. Items without files aren't included, and an item whose
+	 *     file is missing from storageFiles has an empty array.
+	 */
+	public static function getFilesByItemIDs($libraryID, array $itemIDs) {
+		if (!$itemIDs) {
+			return [];
+		}
+		
+		// The SQL varies with the number of ids, so keep the statements only for single items
+		$options = ['cache' => sizeOf($itemIDs) == 1];
+		$sql = "SELECT itemID, storageFileID FROM storageFileItems "
+			. "WHERE itemID IN (" . implode(',', array_fill(0, sizeOf($itemIDs), '?')) . ")";
+		$fileItems = Zotero_DB::query(
+			$sql, array_values($itemIDs), Zotero_Shards::getByLibraryID($libraryID), $options
+		);
+		if (!$fileItems) {
+			return [];
+		}
+		
+		$storageFileIDs = array_values(array_unique(array_column($fileItems, 'storageFileID')));
+		$sql = "SELECT * FROM storageFiles "
+			. "WHERE storageFileID IN (" . implode(',', array_fill(0, sizeOf($storageFileIDs), '?')) . ")";
+		$files = array_column(
+			Zotero_DB::query($sql, $storageFileIDs, 0, $options) ?: [], null, 'storageFileID'
+		);
+		
+		$filesByItemID = [];
+		foreach ($fileItems as $row) {
+			$filesByItemID[$row['itemID']] = $files[$row['storageFileID']] ?? [];
+		}
+		return $filesByItemID;
+	}
+	
 	
 	public static function getDownloadURL(Zotero_Item $item, $ttl=60) {
 		if (!$item->isAttachment()) {

@@ -1131,7 +1131,7 @@ class Zotero_API {
 	//
 	public static function createJSONResponse($entries, array $queryParams, ?Zotero_Permissions $permissions=null) {
 		if (($entries[0] ?? null) instanceof Zotero_Item) {
-			Zotero_Items::preloadResponseData($entries, $queryParams);
+			Zotero_Items::preloadResponseData($entries, $queryParams, $permissions);
 		}
 		
 		$json = [];

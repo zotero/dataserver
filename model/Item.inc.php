@@ -88,6 +88,10 @@ class Zotero_Item extends Zotero_DataObject {
 	// Rows from itemAttachments, itemAnnotations, and groupItems, by table name
 	private $dbRows = [];
 	
+	// Set by setPreloadedData()
+	private $bestAttachment = null;
+	private $storageFile = null;
+	
 	// Track where data was loaded from for cache mismatch debugging
 	private $dataSources = [];
 
@@ -547,8 +551,15 @@ class Zotero_Item extends Zotero_DataObject {
 		$this->clearChanged('primaryData');
 		$this->identified = true;
 		if ($reload) {
-			$this->dbRows = [];
+			$this->clearPreloadedData();
 		}
+	}
+	
+	
+	private function clearPreloadedData() {
+		$this->dbRows = [];
+		$this->bestAttachment = null;
+		$this->storageFile = null;
 	}
 	
 	
@@ -2489,7 +2500,7 @@ class Zotero_Item extends Zotero_DataObject {
 		}
 		
 		$this->finalizeSave($env);
-		$this->dbRows = [];
+		$this->clearPreloadedData();
 		
 		if ($isNew) {
 			Zotero_Notifier::trigger('add', 'item', $this->_libraryID . "/" . $this->_key);
@@ -3511,9 +3522,7 @@ class Zotero_Item extends Zotero_DataObject {
 	
 	
 	/**
-	 * Looks for attachment in the following order: oldest PDF attachment matching parent URL,
-	 * oldest non-PDF attachment matching parent URL, oldest PDF attachment not matching URL,
-	 * old non-PDF attachment not matching URL
+	 * Get the first attachment in the order given by Zotero_Items::getBestAttachmentIDs()
 	 *
 	 * @return {Zotero.Item|FALSE} - Attachment item or FALSE if none
 	 */
@@ -3521,45 +3530,26 @@ class Zotero_Item extends Zotero_DataObject {
 		if (!$this->isRegularItem()) {
 			throw new Exception("getBestAttachment() can only be called on regular items");
 		}
-		$attachments = $this->getBestAttachments();
-		return $attachments ? $attachments[0] : false;
+		if (isset($this->bestAttachment)) {
+			return $this->bestAttachment;
+		}
+		$itemIDs = Zotero_Items::getBestAttachmentIDs($this->libraryID, [$this->id])[$this->id] ?? [];
+		return $itemIDs ? Zotero_Items::get($this->libraryID, $itemIDs[0]) : false;
 	}
 	
 	
 	/**
-	 * Looks for attachment in the following order: oldest PDF attachment matching parent URL,
-	 * oldest PDF attachment not matching parent URL, oldest non-PDF attachment matching parent URL,
-	 * old non-PDF attachment not matching parent URL
+	 * Get the file associated with this attachment
 	 *
-	 * Unlike the client, this doesn't include linked-file attachments.
-	 *
-	 * @return {Zotero.Item[]} - An array of Zotero items
+	 * @return array|false - See Zotero_Storage::getFilesByItemIDs(), or false if there's no file
 	 */
-	public function getBestAttachments() {
-		if (!$this->isRegularItem()) {
-			throw new Exception("getBestAttachments() can only be called on regular items");
+	public function getStorageFile() {
+		if (isset($this->storageFile)) {
+			return $this->storageFile;
 		}
-		
-		$url = $this->getField('url', false, false, true);
-		$urlFieldID = Zotero_ItemFields::getID('url');
-		$linkedURLLinkMode = Zotero_Attachments::linkModeNameToNumber('linked_url') + 1;
-		$linkedFileLinkMode = Zotero_Attachments::linkModeNameToNumber('linked_file') + 1;
-		
-		$sql = "SELECT IA.itemID FROM itemAttachments IA NATURAL JOIN items I "
-			. "LEFT JOIN itemData ID ON (IA.itemID=ID.itemID AND fieldID=$urlFieldID) "
-			. "WHERE sourceItemID=? AND linkMode NOT IN ($linkedURLLinkMode, $linkedFileLinkMode) "
-			. "AND IA.itemID NOT IN (SELECT itemID FROM deletedItems) "
-			. "ORDER BY mimeType='application/pdf' DESC, value=? DESC, dateAdded ASC";
-		$itemIDs = Zotero_DB::columnQuery(
-			$sql,
-			[
-				$this->id,
-				$url
-			],
-			Zotero_Shards::getByLibraryID($this->libraryID)
-		);
-		return $itemIDs ? Zotero_Items::get($this->libraryID, $itemIDs) : [];
+		return Zotero_Storage::getFilesByItemIDs($this->libraryID, [$this->id])[$this->id] ?? false;
 	}
+	
 	
 	//
 	// Annotation methods
@@ -5382,6 +5372,11 @@ class Zotero_Item extends Zotero_DataObject {
 					// getSource() treats non-integers as keys
 					$this->sourceItem = $data ? (int) $data : false;
 				}
+				break;
+			
+			case 'bestAttachment':
+			case 'storageFile':
+				$this->$type = $data;
 				break;
 			
 			case 'numNotes':

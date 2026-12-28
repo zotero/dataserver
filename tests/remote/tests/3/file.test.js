@@ -1645,6 +1645,90 @@ describe('File', function () {
 		assert.notProperty(json.links.attachment, 'attachmentSize');
 	});
 
+	it('should use the same best attachment for items requested together and individually', async function () {
+		let userID = config.get('userID');
+		let url = 'https://example.com/article';
+		
+		let addAttachment = async (parentKey, props) => {
+			let key = await API.createAttachmentItem('imported_url', props, parentKey, 'key');
+			let contents = randomString(50);
+			let md5 = crypto.createHash('md5').update(contents).digest('hex');
+			let response = await API.userPost(
+				userID,
+				`items/${key}/file`,
+				implodeParams({
+					md5,
+					mtime: Date.now(),
+					filename: `${key}.bin`,
+					filesize: contents.length
+				}),
+				['Content-Type: application/x-www-form-urlencoded', 'If-None-Match: *']
+			);
+			assert200(response);
+			let json = API.getJSONFromResponse(response);
+			toDelete.push(md5);
+			response = await HTTP.post(
+				json.url,
+				json.prefix + contents + json.suffix,
+				[`Content-Type: ${json.contentType}`]
+			);
+			assert201(response);
+			response = await API.userPost(
+				userID,
+				`items/${key}/file`,
+				`upload=${json.uploadKey}`,
+				['Content-Type: application/x-www-form-urlencoded', 'If-None-Match: *']
+			);
+			assert204(response);
+			return key;
+		};
+		let html = { contentType: 'text/html' };
+		let pdf = { contentType: 'application/pdf' };
+		let date = day => ({ dateAdded: `2020-01-0${day}T00:00:00Z` });
+		
+		// PDF with matching URL before older PDFs and non-PDFs
+		let parent1 = await API.createItem('webpage', { url }, 'key');
+		let other1 = await addAttachment(parent1, { ...html, url, ...date(1) });
+		let other2 = await addAttachment(parent1, { ...pdf, url: `${url}/2`, ...date(2) });
+		let best1 = await addAttachment(parent1, { ...pdf, url, ...date(3) });
+		
+		// Without a URL on the parent, oldest attachment that isn't in the trash
+		let parent2 = await API.createItem('book', false, 'key');
+		let trashed = await addAttachment(parent2, { ...pdf, url, ...date(1), deleted: 1 });
+		let other3 = await addAttachment(parent2, { ...html, url, ...date(3) });
+		let best2 = await addAttachment(parent2, { ...html, url: `${url}/2`, ...date(2) });
+		
+		// No file
+		let parent3 = await API.createItem('book', false, 'key');
+		let noFile = await API.createAttachmentItem('imported_url', pdf, parent3, 'key');
+		
+		let parents = [parent1, parent2, parent3];
+		for (let keys of [
+			parents,
+			// With all attachments
+			[...parents, other1, other2, best1, trashed, other3, best2, noFile],
+			// With only attachments that aren't the best ones
+			[...parents, other1, other2, other3]
+		]) {
+			let response = await API.userGet(
+				userID, `items?itemKey=${keys.join(',')}&includeTrashed=1`
+			);
+			assert200(response);
+			let items = new Map(API.getJSONFromResponse(response).map(x => [x.key, x]));
+			assert.sameMembers([...items.keys()], keys);
+			
+			assert.match(items.get(parent1).links.attachment.href, new RegExp(`/${best1}$`));
+			assert.match(items.get(parent2).links.attachment.href, new RegExp(`/${best2}$`));
+			assert.notProperty(items.get(parent3).links, 'attachment');
+			
+			for (let key of keys) {
+				response = await API.userGet(userID, `items/${key}`);
+				assert200(response);
+				assert.deepEqual(items.get(key), API.getJSONFromResponse(response));
+			}
+		}
+	});
+
 	// PHP: testClientV5ShouldRejectFileSizeMismatch
 	it('should reject file size mismatch for client v5', async function () {
 		await API.userClear(config.get('userID'));
