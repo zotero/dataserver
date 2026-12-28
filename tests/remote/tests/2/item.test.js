@@ -846,9 +846,7 @@ describe('Items (API v2)', function () {
 		let response = await API.get('items/new?itemType=attachment&linkMode=linked_url');
 		let json = JSON.parse(response.getBody());
 		json.parentItem = key;
-		// Generate a random 8-character key
-		json.itemKey = Array.from({ length: 8 }, () => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[Math.floor(Math.random() * 32)]
-		).join('');
+		json.itemKey = API.generateKey();
 		json.itemVersion = 0;
 
 		response = await API.userPost(
