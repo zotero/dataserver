@@ -77,6 +77,8 @@ class ApiController extends Controller {
 	private $startTime = false;
 	private $timeLogged = false;
 	private $timings = [];
+	// DB time and query count for each label in $timings
+	private $dbTimings = [];
 	
 	
 	public function init($extra) {
@@ -1641,6 +1643,10 @@ class ApiController extends Controller {
 
 	protected function startTiming($label) {
 		$this->timings['_start_' . $label] = microtime(true);
+		$this->dbTimings['_start_' . $label] = [
+			'time' => Zotero_DB::getQueryTime(),
+			'queries' => Zotero_DB::getQueryCount()
+		];
 	}
 
 
@@ -1653,6 +1659,14 @@ class ApiController extends Controller {
 				$this->timings[$label] = 0;
 			}
 			$this->timings[$label] += $elapsed;
+			
+			$dbStart = $this->dbTimings[$startKey];
+			unset($this->dbTimings[$startKey]);
+			if (!isset($this->dbTimings[$label])) {
+				$this->dbTimings[$label] = ['time' => 0, 'queries' => 0];
+			}
+			$this->dbTimings[$label]['time'] += Zotero_DB::getQueryTime() - $dbStart['time'];
+			$this->dbTimings[$label]['queries'] += Zotero_DB::getQueryCount() - $dbStart['queries'];
 		}
 	}
 
@@ -1678,6 +1692,8 @@ class ApiController extends Controller {
 				// Skip internal start markers
 				if (str_starts_with($label, '_start_')) continue;
 				$parts[] = "$label=" . round($elapsed * 1000) . "ms";
+				$parts[] = "$label.db=" . round($this->dbTimings[$label]['time'] * 1000) . "ms";
+				$parts[] = "$label.queries=" . $this->dbTimings[$label]['queries'];
 			}
 			if (Z_Core::$MC) {
 				$parts[] = "mc=" . round(Z_Core::$MC->requestTime * 1000) . "ms";
@@ -1855,6 +1871,8 @@ class ApiController extends Controller {
 		foreach ($this->timings as $label => $elapsed) {
 			if (str_starts_with($label, '_start_')) continue;
 			StatsD::timing("api.request.phase.$label", $elapsed * 1000, 0.25);
+			StatsD::timing("api.request.phase_db.$label", $this->dbTimings[$label]['time'] * 1000, 0.25);
+			StatsD::distribution("api.request.phase_queries.$label", $this->dbTimings[$label]['queries'], 0.25);
 		}
 
 		StatsD::timing("api.memcached", Z_Core::$MC->requestTime * 1000, 0.25);

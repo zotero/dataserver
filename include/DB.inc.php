@@ -39,8 +39,10 @@ class Zotero_DB {
 	
 	protected static $instances;
 	
-	// Seconds spent executing statements during this request
+	// Seconds spent preparing and executing statements during this request
 	private static $queryTime = 0.0;
+	// Number of statements executed during this request
+	private static $queryCount = 0;
 	
 	protected $connections = [];
 	protected $replicaConnections = [];
@@ -1248,12 +1250,27 @@ class Zotero_DB {
 	
 	
 	/**
-	 * Get the total time spent executing statements during this request
+	 * Get the total time spent preparing and executing statements during this request
 	 *
 	 * @return float Seconds
 	 */
 	public static function getQueryTime() {
 		return self::$queryTime;
+	}
+	
+	
+	public static function incrementQueryCount() {
+		self::$queryCount++;
+	}
+	
+	
+	/**
+	 * Get the number of statements executed during this request
+	 *
+	 * @return int
+	 */
+	public static function getQueryCount() {
+		return self::$queryCount;
 	}
 	
 	
@@ -1520,11 +1537,15 @@ class Zotero_DB_Statement extends Zend_Db_Statement_Mysqli {
 	private $isWriteQuery;
 	
 	public function __construct($link, $sql, $shardID=0) {
+		$start = microtime(true);
 		try {
 			parent::__construct($link, $sql);
 		}
 		catch (Exception $e) {
 			Zotero_DB::error($e, $sql, array(), $shardID);
+		}
+		finally {
+			Zotero_DB::addQueryTime(microtime(true) - $start);
 		}
 		$this->link = $link;
 		$this->sql = $sql;
@@ -1540,6 +1561,7 @@ class Zotero_DB_Statement extends Zend_Db_Statement_Mysqli {
 		}
 		finally {
 			Zotero_DB::addQueryTime(microtime(true) - $start);
+			Zotero_DB::incrementQueryCount();
 		}
 	}
 	
