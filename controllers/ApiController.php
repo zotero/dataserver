@@ -77,7 +77,7 @@ class ApiController extends Controller {
 	private $startTime = false;
 	private $timeLogged = false;
 	private $timings = [];
-	// DB time and query count for each label in $timings
+	// DB time (including preparing statements) and query count for each label in $timings
 	private $dbTimings = [];
 	
 	
@@ -1644,7 +1644,7 @@ class ApiController extends Controller {
 	protected function startTiming($label) {
 		$this->timings['_start_' . $label] = microtime(true);
 		$this->dbTimings['_start_' . $label] = [
-			'time' => Zotero_DB::getQueryTime(),
+			'time' => Zotero_DB::getQueryTime() + Zotero_DB::getPrepareTime(),
 			'queries' => Zotero_DB::getQueryCount()
 		];
 	}
@@ -1665,7 +1665,8 @@ class ApiController extends Controller {
 			if (!isset($this->dbTimings[$label])) {
 				$this->dbTimings[$label] = ['time' => 0, 'queries' => 0];
 			}
-			$this->dbTimings[$label]['time'] += Zotero_DB::getQueryTime() - $dbStart['time'];
+			$this->dbTimings[$label]['time'] += Zotero_DB::getQueryTime() + Zotero_DB::getPrepareTime()
+				- $dbStart['time'];
 			$this->dbTimings[$label]['queries'] += Zotero_DB::getQueryCount() - $dbStart['queries'];
 		}
 	}

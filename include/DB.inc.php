@@ -39,8 +39,10 @@ class Zotero_DB {
 	
 	protected static $instances;
 	
-	// Seconds spent preparing and executing statements during this request
+	// Seconds spent executing statements during this request
 	private static $queryTime = 0.0;
+	// Seconds spent preparing statements during this request
+	private static $prepareTime = 0.0;
 	// Number of statements executed during this request
 	private static $queryCount = 0;
 	
@@ -1250,12 +1252,27 @@ class Zotero_DB {
 	
 	
 	/**
-	 * Get the total time spent preparing and executing statements during this request
+	 * Get the total time spent executing statements during this request
 	 *
 	 * @return float Seconds
 	 */
 	public static function getQueryTime() {
 		return self::$queryTime;
+	}
+	
+	
+	public static function addPrepareTime($seconds) {
+		self::$prepareTime += $seconds;
+	}
+	
+	
+	/**
+	 * Get the total time spent preparing statements during this request
+	 *
+	 * @return float Seconds
+	 */
+	public static function getPrepareTime() {
+		return self::$prepareTime;
 	}
 	
 	
@@ -1545,7 +1562,7 @@ class Zotero_DB_Statement extends Zend_Db_Statement_Mysqli {
 			Zotero_DB::error($e, $sql, array(), $shardID);
 		}
 		finally {
-			Zotero_DB::addQueryTime(microtime(true) - $start);
+			Zotero_DB::addPrepareTime(microtime(true) - $start);
 		}
 		$this->link = $link;
 		$this->sql = $sql;
