@@ -3294,4 +3294,73 @@ describe('Items', function () {
 		// Reset schema version
 		API.resetSchemaVersion();
 	});
+
+	it('should return the same JSON for items requested together and individually', async function () {
+		let userID = config.get('userID');
+		
+		let collectionKeys = [];
+		for (let name of ['A', 'B']) {
+			collectionKeys.push(await API.createCollection(name, false, 'key'));
+		}
+		
+		let bookKey = await API.createItem('book', {
+			title: 'Book',
+			collections: collectionKeys,
+			tags: [{ tag: 'b' }, { tag: 'a', type: 1 }],
+			relations: {
+				'owl:sameAs': [
+					'http://zotero.org/groups/1/items/BBBBBBBB',
+					'http://zotero.org/groups/1/items/AAAAAAAA'
+				],
+				'dc:replaces': `http://zotero.org/users/${userID}/items/CCCCCCCC`
+			}
+		}, 'key');
+		// Relate the first item from the other side only
+		let relatedKey = await API.createItem('journalArticle', {
+			title: 'Article',
+			relations: {
+				'dc:relation': `http://zotero.org/users/${userID}/items/${bookKey}`
+			}
+		}, 'key');
+		let emptyKey = await API.createItem('book', {}, 'key');
+		
+		let childNoteKey = await API.createNoteItem('Child', bookKey, 'key');
+		let noteKey = await API.createNoteItem('Standalone', false, 'key');
+		let pdfKey = await API.createAttachmentItem(
+			'imported_url', { contentType: 'application/pdf' }, bookKey, 'key'
+		);
+		let trashedKey = await API.createAttachmentItem('linked_url', { deleted: 1 }, bookKey, 'key');
+		let annotationKey = await API.createAnnotationItem(
+			'highlight', { annotationComment: 'Comment' }, pdfKey, 'key'
+		);
+		
+		let keys = [
+			bookKey, relatedKey, emptyKey, childNoteKey, noteKey, pdfKey, trashedKey, annotationKey
+		];
+		let getTogether = async () => {
+			let response = await API.userGet(
+				userID, `items?itemKey=${keys.join(',')}&includeTrashed=1`
+			);
+			assert200(response);
+			return new Map(API.getJSONFromResponse(response).map(x => [x.key, x]));
+		};
+		let together = await getTogether();
+		assert.sameMembers([...together.keys()], keys);
+		
+		for (let key of keys) {
+			let response = await API.userGet(userID, `items/${key}`);
+			assert200(response);
+			assert.deepEqual(together.get(key), API.getJSONFromResponse(response));
+		}
+		
+		// Child counts include items in the trash
+		assert.equal(together.get(bookKey).meta.numChildren, 3);
+		assert.equal(together.get(emptyKey).meta.numChildren, 0);
+		assert.equal(together.get(pdfKey).meta.numChildren, 1);
+		assert.sameMembers(together.get(bookKey).data.collections, collectionKeys);
+		assert.equal(
+			together.get(bookKey).data.relations['dc:relation'],
+			`http://zotero.org/users/${userID}/items/${relatedKey}`
+		);
+	});
 });

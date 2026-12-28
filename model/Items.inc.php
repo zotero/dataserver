@@ -676,6 +676,210 @@ class Zotero_Items {
 	
 	
 	/**
+	 * Load data used by Zotero_Item::toResponseJSON() for multiple items at once
+	 *
+	 * This is done even for items with cached JSON. Most of the data is either part of the cache key
+	 * or can change without the item's version changing, in which case the current values replace the
+	 * ones in the cached JSON.
+	 *
+	 * @param Zotero_Item[] $items - Unmodified items, from one or more libraries
+	 * @param array $requestParams
+	 */
+	public static function preloadResponseData(array $items, array $requestParams) {
+		$byLibrary = [];
+		foreach ($items as $item) {
+			$byLibrary[$item->libraryID][$item->id] = $item;
+		}
+		foreach ($byLibrary as $libraryID => $libraryItems) {
+			// Nothing to batch
+			if (sizeOf($libraryItems) == 1) {
+				continue;
+			}
+			foreach (array_chunk($libraryItems, 100, true) as $chunk) {
+				self::preloadResponseDataForLibrary($libraryID, $chunk, $requestParams);
+			}
+		}
+	}
+	
+	
+	/**
+	 * @param int $libraryID
+	 * @param Zotero_Item[] $items - Items keyed by itemID
+	 * @param array $requestParams
+	 */
+	private static function preloadResponseDataForLibrary($libraryID, array $items, array $requestParams) {
+		$shardID = Zotero_Shards::getByLibraryID($libraryID);
+		
+		// Run a query on the shard with '%s' replaced by a comma-separated list of the given itemIDs
+		$query = function ($sql, array $itemIDs) use ($shardID) {
+			if (!$itemIDs) {
+				return [];
+			}
+			return Zotero_DB::query(
+				sprintf($sql, implode(',', array_map('intval', $itemIDs))),
+				false,
+				$shardID,
+				// The SQL varies with the number of ids, so don't keep the statement
+				['cache' => false]
+			) ?: [];
+		};
+		
+		$itemIDs = array_keys($items);
+		$regularItemIDs = [];
+		$noteIDs = [];
+		$attachmentIDs = [];
+		$annotationIDs = [];
+		foreach ($items as $itemID => $item) {
+			if ($item->isNote()) {
+				$noteIDs[] = $itemID;
+			}
+			else if ($item->isAttachment()) {
+				$attachmentIDs[] = $itemID;
+			}
+			else if ($item->isAnnotation()) {
+				$annotationIDs[] = $itemID;
+			}
+			else {
+				$regularItemIDs[] = $itemID;
+			}
+		}
+		
+		// Field values
+		$fields = array_fill_keys($itemIDs, []);
+		foreach ($query("SELECT itemID, fieldID, value FROM itemData WHERE itemID IN (%s)", $itemIDs) as $row) {
+			$fields[$row['itemID']][] = $row;
+		}
+		foreach ($fields as $itemID => $rows) {
+			$items[$itemID]->setPreloadedData('itemData', $rows);
+		}
+		unset($fields);
+		
+		// Attachment properties and parent items
+		$sql = "SELECT " . Zotero_Item::getDBRowColumns('itemAttachments')
+			. " FROM itemAttachments WHERE itemID IN (%s)";
+		foreach ($query($sql, $attachmentIDs) as $row) {
+			$items[$row['itemID']]->setPreloadedData('itemAttachments', $row);
+		}
+		foreach ($query("SELECT itemID, sourceItemID FROM itemNotes WHERE itemID IN (%s)", $noteIDs) as $row) {
+			$items[$row['itemID']]->setPreloadedData('source', $row['sourceItemID']);
+		}
+		$sql = "SELECT itemID, parentItemID FROM itemAnnotations WHERE itemID IN (%s)";
+		foreach ($query($sql, $annotationIDs) as $row) {
+			$items[$row['itemID']]->setPreloadedData('source', $row['parentItemID']);
+		}
+		
+		// The rest isn't used for publications endpoints
+		if (!empty($requestParams['publications'])) {
+			return;
+		}
+		
+		// Child counts, including children in the trash
+		$pdfIDs = array_filter($attachmentIDs, function ($itemID) use ($items) {
+			return $items[$itemID]->isPDFAttachment();
+		});
+		foreach ([
+			['numNotes', 'itemNotes', 'sourceItemID', $regularItemIDs],
+			['numAttachments', 'itemAttachments', 'sourceItemID', array_merge($regularItemIDs, $noteIDs)],
+			['numAnnotations', 'itemAnnotations', 'parentItemID', $pdfIDs]
+		] as [$type, $table, $col, $parentIDs]) {
+			$counts = array_fill_keys($parentIDs, 0);
+			$sql = "SELECT $col AS parentID, COUNT(*) AS num FROM $table WHERE $col IN (%s) GROUP BY $col";
+			foreach ($query($sql, $parentIDs) as $row) {
+				$counts[$row['parentID']] = $row['num'];
+			}
+			foreach ($counts as $itemID => $num) {
+				$items[$itemID]->setPreloadedData($type, $num);
+			}
+		}
+		
+		// Collections and relations are only in 'data'
+		if (!in_array('data', $requestParams['include'])) {
+			return;
+		}
+		
+		$topLevelIDs = array_filter($itemIDs, function ($itemID) use ($items) {
+			return !$items[$itemID]->getSource();
+		});
+		$collections = array_fill_keys($topLevelIDs, []);
+		$sql = "SELECT itemID, C.key FROM collectionItems JOIN collections C USING (collectionID) "
+			. "WHERE itemID IN (%s)";
+		foreach ($query($sql, $topLevelIDs) as $row) {
+			$collections[$row['itemID']][] = $row['key'];
+		}
+		foreach ($collections as $itemID => $keys) {
+			$items[$itemID]->setPreloadedData('collections', $keys);
+		}
+		
+		// Items can have thousands of relations, so limit the number loaded at once
+		foreach (array_chunk($items, 25, true) as $chunk) {
+			self::preloadRelations($libraryID, $chunk, $query);
+		}
+	}
+	
+	
+	/**
+	 * @param int $libraryID
+	 * @param Zotero_Item[] $items - Items keyed by itemID
+	 * @param callable $query - Function that takes SQL and an array of itemIDs and returns rows
+	 */
+	private static function preloadRelations($libraryID, array $items, callable $query) {
+		// URI columns are compared case-insensitively and ignoring trailing spaces
+		$normalizeURI = function ($uri) {
+			return strtolower(rtrim($uri, ' '));
+		};
+		
+		$data = [];
+		$uris = [];
+		$uriItemIDs = [];
+		foreach ($items as $itemID => $item) {
+			$data[$itemID] = [
+				'bySubject' => [],
+				'relatedByObject' => [],
+				'linkedByObject' => [],
+				'relatedItemKeys' => []
+			];
+			$uri = Zotero_URI::getItemURI($item);
+			$uris[] = $uri;
+			$uriItemIDs[$normalizeURI($uri)] = $itemID;
+		}
+		
+		foreach (Zotero_Relations::getByURIs($libraryID, $uris) as $rel) {
+			$itemID = $uriItemIDs[$normalizeURI($rel->subject)] ?? null;
+			if ($itemID) {
+				$data[$itemID]['bySubject'][] = $rel;
+			}
+		}
+		$reverseTypes = [
+			Zotero_Relations::$relatedItemPredicate => 'relatedByObject',
+			Zotero_Relations::$linkedObjectPredicate => 'linkedByObject'
+		];
+		$reverse = Zotero_Relations::getByURIs($libraryID, false, array_keys($reverseTypes), $uris);
+		foreach ($reverse as $rel) {
+			$itemID = $uriItemIDs[$normalizeURI($rel->object)] ?? null;
+			$type = $reverseTypes[$rel->predicate] ?? null;
+			if ($itemID && $type) {
+				$data[$itemID][$type][] = $rel;
+			}
+		}
+		
+		// TEMP: Old-style related items, in both directions
+		$itemIDs = array_keys($items);
+		$sql = "SELECT IR.itemID AS id, I.key FROM itemRelated IR "
+			. "JOIN items I ON (IR.linkedItemID=I.itemID) WHERE IR.itemID IN (%s)";
+		$rows = $query($sql, $itemIDs);
+		$sql = "SELECT IR.linkedItemID AS id, I.key FROM itemRelated IR "
+			. "JOIN items I ON (IR.itemID=I.itemID) WHERE IR.linkedItemID IN (%s)";
+		foreach (array_merge($rows, $query($sql, $itemIDs)) as $row) {
+			$data[$row['id']]['relatedItemKeys'][] = $row['key'];
+		}
+		
+		foreach ($data as $itemID => $itemRelations) {
+			$items[$itemID]->setPreloadedData('relations', $itemRelations);
+		}
+	}
+	
+	
+	/**
 	 * Store item in internal id-based cache
 	 */
 	public static function cache(Zotero_Item $item) {

@@ -86,11 +86,21 @@ class Zotero_Relations extends Zotero_ClassicDataObjects {
 	
 	
 	/**
+	 * Get relations matching all of the passed values
+	 *
+	 * Each value can be a string or an array of strings to match any of.
+	 *
 	 * @return Zotero_Relation[]
 	 */
 	public static function getByURIs($libraryID, $subject=false, $predicate=false, $object=false) {
 		if ($predicate) {
-			$predicate = implode(':', self::_getPrefixAndValue($predicate));
+			// Convert predicates to 'prefix:value' form
+			$normalize = function ($p) {
+				return implode(':', self::_getPrefixAndValue($p));
+			};
+			$predicate = is_array($predicate)
+				? array_map($normalize, $predicate)
+				: $normalize($predicate);
 		}
 		
 		if (!is_int($libraryID)) {
@@ -104,20 +114,24 @@ class Zotero_Relations extends Zotero_ClassicDataObjects {
 		$sql = "SELECT relationID AS id, libraryID, subject, predicate, object "
 			. "FROM relations WHERE libraryID=?";
 		$params = array($libraryID);
-		if ($subject) {
-			$sql .= " AND subject=?";
-			$params[] = $subject;
+		$hasArray = false;
+		foreach (['subject' => $subject, 'predicate' => $predicate, 'object' => $object] as $col => $val) {
+			if (!$val) {
+				continue;
+			}
+			if (is_array($val)) {
+				$hasArray = true;
+				$sql .= " AND $col IN (" . implode(',', array_fill(0, sizeOf($val), '?')) . ")";
+				$params = array_merge($params, array_values($val));
+			}
+			else {
+				$sql .= " AND $col=?";
+				$params[] = $val;
+			}
 		}
-		if ($predicate) {
-			$sql .= " AND predicate=?";
-			$params[] = $predicate;
-		}
-		if ($object) {
-			$sql .= " AND object=?";
-			$params[] = $object;
-		}
+		$sql .= " ORDER BY relationID";
 		$rows = Zotero_DB::query(
-			$sql, $params, Zotero_Shards::getByLibraryID($libraryID)
+			$sql, $params, Zotero_Shards::getByLibraryID($libraryID), ['cache' => !$hasArray]
 		);
 		if (!$rows) {
 			return array();

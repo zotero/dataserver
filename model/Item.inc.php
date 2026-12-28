@@ -552,6 +552,11 @@ class Zotero_Item extends Zotero_DataObject {
 	}
 	
 	
+	public static function getDBRowColumns($table) {
+		return self::$dbRowColumns[$table];
+	}
+	
+	
 	/**
 	 * Get this item's row from a table with one row per item
 	 *
@@ -5018,7 +5023,18 @@ class Zotero_Item extends Zotero_DataObject {
 		
 		$sql = "SELECT fieldID, value FROM itemData WHERE itemID=?";
 		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$fields = Zotero_DB::queryFromStatement($stmt, $this->id);
+		$this->populateItemData(Zotero_DB::queryFromStatement($stmt, $this->id));
+	}
+	
+	
+	/**
+	 * Set field values from itemData rows and mark the item data as loaded
+	 *
+	 * Fields that are valid for the item type but don't have a row are set to false.
+	 *
+	 * @param array $rows - Rows with 'fieldID' and 'value'
+	 */
+	private function populateItemData($rows) {
 		$this->dataSources['itemData'] = 'db';
 		
 		$itemTypeFields = Zotero_ItemFields::getItemTypeFields($this->itemTypeID);
@@ -5032,9 +5048,9 @@ class Zotero_Item extends Zotero_DataObject {
 			}
 		}
 
-		if ($fields) {
-			foreach ($fields as $field) {
-				$this->setField($field['fieldID'], $field['value'], true, true);
+		if ($rows) {
+			foreach ($rows as $row) {
+				$this->setField($row['fieldID'], $row['value'], true, true);
 			}
 		}
 		
@@ -5271,18 +5287,52 @@ class Zotero_Item extends Zotero_DataObject {
 		
 		$itemURI = Zotero_URI::getItemURI($this);
 		
+		$bySubject = Zotero_Relations::getByURIs($this->libraryID, $itemURI);
+		$relatedByObject = Zotero_Relations::getByURIs(
+			$this->libraryID, false, Zotero_Relations::$relatedItemPredicate, $itemURI
+		);
+		$linkedByObject = Zotero_Relations::getByURIs(
+			$this->libraryID, false, Zotero_Relations::$linkedObjectPredicate, $itemURI
+		);
+		
+		// TEMP: Get old-style related items
+		$sql = "SELECT `key` FROM itemRelated IR "
+			. "JOIN items I ON (IR.linkedItemID=I.itemID) "
+			. "WHERE IR.itemID=?";
+		$relatedItemKeys = Zotero_DB::columnQuery($sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID));
+		// Reverse as well
+		$sql = "SELECT `key` FROM itemRelated IR JOIN items I USING (itemID) WHERE IR.linkedItemID=?";
+		$reverseRelatedItemKeys = Zotero_DB::columnQuery(
+			$sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID)
+		);
+		
+		$this->populateRelations(
+			$bySubject,
+			$relatedByObject,
+			$linkedByObject,
+			array_merge($relatedItemKeys ?: [], $reverseRelatedItemKeys ?: [])
+		);
+	}
+	
+	
+	/**
+	 * Combine relations from all sources, in either direction, and mark the relations as loaded
+	 *
+	 * @param Zotero_Relation[] $bySubject - Relations with this item as the subject
+	 * @param Zotero_Relation[] $relatedByObject - dc:relation relations with this item as the object
+	 * @param Zotero_Relation[] $linkedByObject - owl:sameAs relations with this item as the object
+	 * @param string[] $relatedItemKeys - Keys of old-style related items, in either direction
+	 */
+	private function populateRelations($bySubject, $relatedByObject, $linkedByObject, $relatedItemKeys) {
 		$relations = [];
 		$seen = [];
-		foreach (Zotero_Relations::getByURIs($this->libraryID, $itemURI) as $rel) {
+		foreach ($bySubject as $rel) {
 			$relations[] = [$rel->predicate, $rel->object];
 			$seen[$rel->predicate][$rel->object] = true;
 		}
 		
 		// Related items are bidirectional, so include any with this item as the object
-		$reverseRelations = Zotero_Relations::getByURIs(
-			$this->libraryID, false, Zotero_Relations::$relatedItemPredicate, $itemURI
-		);
-		foreach ($reverseRelations as $rel) {
+		foreach ($relatedByObject as $rel) {
 			// Only add if not already added in other direction
 			if (!isset($seen[$rel->predicate][$rel->subject])) {
 				$relations[] = [$rel->predicate, $rel->subject];
@@ -5292,20 +5342,11 @@ class Zotero_Item extends Zotero_DataObject {
 		
 		// Also include any owl:sameAs relations with this item as the object
 		// (as sent by client via classic sync)
-		$reverseRelations = Zotero_Relations::getByURIs(
-			$this->libraryID, false, Zotero_Relations::$linkedObjectPredicate, $itemURI
-		);
-		foreach ($reverseRelations as $rel) {
+		foreach ($linkedByObject as $rel) {
 			$relations[] = [$rel->predicate, $rel->subject];
 		}
 		
-		// TEMP: Get old-style related items
-		//
-		// Add related items
-		$sql = "SELECT `key` FROM itemRelated IR "
-			. "JOIN items I ON (IR.linkedItemID=I.itemID) "
-			. "WHERE IR.itemID=?";
-		$relatedItemKeys = Zotero_DB::columnQuery($sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID));
+		// TEMP: Old-style related items
 		if ($relatedItemKeys) {
 			$prefix = Zotero_URI::getLibraryURI($this->libraryID) . "/items/";
 			$predicate = Zotero_Relations::$relatedItemPredicate;
@@ -5313,22 +5354,73 @@ class Zotero_Item extends Zotero_DataObject {
 				$relations[] = [$predicate, $prefix . $key];
 			}
 		}
-		// Reverse as well
-		$sql = "SELECT `key` FROM itemRelated IR JOIN items I USING (itemID) WHERE IR.linkedItemID=?";
-		$reverseRelatedItemKeys = Zotero_DB::columnQuery(
-			$sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID)
-		);
-		if ($reverseRelatedItemKeys) {
-			$prefix = Zotero_URI::getLibraryURI($this->libraryID) . "/items/";
-			$predicate = Zotero_Relations::$relatedItemPredicate;
-			foreach ($reverseRelatedItemKeys as $key) {
-				$relations[] = [$predicate, $prefix . $key];
-			}
-		}
 		
 		$this->relations = $relations;
 		$this->loaded['relations'] = true;
 		$this->clearChanged('relations');
+	}
+	
+	
+	/**
+	 * Fill in data loaded in bulk by Zotero_Items::preloadResponseData()
+	 *
+	 * Data that's already loaded is left alone.
+	 *
+	 * @param string $type
+	 * @param mixed $data
+	 */
+	public function setPreloadedData($type, $data) {
+		switch ($type) {
+			case 'itemAttachments':
+				if (!isset($this->dbRows[$type])) {
+					$this->dbRows[$type] = $data;
+				}
+				break;
+			
+			case 'source':
+				if (!isset($this->sourceItem)) {
+					// getSource() treats non-integers as keys
+					$this->sourceItem = $data ? (int) $data : false;
+				}
+				break;
+			
+			case 'numNotes':
+			case 'numAttachments':
+			case 'numAnnotations':
+				if (!isset($this->$type)) {
+					$this->$type = (int) $data;
+				}
+				break;
+			
+			case 'itemData':
+				if (!$this->loaded['itemData']) {
+					$this->populateItemData($data);
+				}
+				break;
+			
+			case 'collections':
+				if (!$this->loaded['collections']) {
+					sort($data);
+					$this->collections = $data;
+					$this->loaded['collections'] = true;
+					$this->clearChanged('collections');
+				}
+				break;
+			
+			case 'relations':
+				if (!$this->loaded['relations']) {
+					$this->populateRelations(
+						$data['bySubject'],
+						$data['relatedByObject'],
+						$data['linkedByObject'],
+						$data['relatedItemKeys']
+					);
+				}
+				break;
+			
+			default:
+				throw new Exception("Invalid preload type '$type'");
+		}
 	}
 	
 	
