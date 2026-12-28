@@ -74,7 +74,20 @@ class Zotero_Item extends Zotero_DataObject {
 		'position' => null
 	];
 	private $annotationTitle = null;
+	
+	// Columns to load for tables used with getDBRow()
+	private static $dbRowColumns = [
+		// linkMode is an ENUM, so subtract 1 to get a 0-indexed number, which MySQL returns as a float
+		'itemAttachments' => "itemID, sourceItemID, linkMode - 1 AS linkMode, mimeType, charsetID, "
+			. "path, storageModTime, storageHash, lastRead",
+		'itemAnnotations' => "itemID, parentItemID, type, authorName, text, comment, color, "
+			. "pageLabel, sortIndex, position",
+		'groupItems' => "itemID, createdByUserID, lastModifiedByUserID"
+	];
 
+	// Rows from itemAttachments, itemAnnotations, and groupItems, by table name
+	private $dbRows = [];
+	
 	// Track where data was loaded from for cache mismatch debugging
 	private $dataSources = [];
 
@@ -533,6 +546,30 @@ class Zotero_Item extends Zotero_DataObject {
 		$this->loaded['primaryData'] = true;
 		$this->clearChanged('primaryData');
 		$this->identified = true;
+		if ($reload) {
+			$this->dbRows = [];
+		}
+	}
+	
+	
+	/**
+	 * Get this item's row from a table with one row per item
+	 *
+	 * The row is kept until the item is saved or reloaded.
+	 *
+	 * @return array|false - Row, or false if there's no row for the item
+	 */
+	private function getDBRow($table) {
+		if (!isset($this->dbRows[$table])) {
+			$sql = "SELECT " . self::$dbRowColumns[$table] . " FROM $table WHERE itemID=?";
+			$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
+			$row = Zotero_DB::rowQueryFromStatement($stmt, $this->id);
+			if (!$row) {
+				return false;
+			}
+			$this->dbRows[$table] = $row;
+		}
+		return $this->dbRows[$table];
 	}
 	
 	
@@ -1045,14 +1082,14 @@ class Zotero_Item extends Zotero_DataObject {
 	
 	
 	private function getCreatedByUserID() {
-		$sql = "SELECT createdByUserID FROM groupItems WHERE itemID=?";
-		return Zotero_DB::valueQuery($sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID));
+		$row = $this->getDBRow('groupItems');
+		return $row ? $row['createdByUserID'] : false;
 	}
 	
 	
 	private function getLastModifiedByUserID() {
-		$sql = "SELECT lastModifiedByUserID FROM groupItems WHERE itemID=?";
-		return Zotero_DB::valueQuery($sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID));
+		$row = $this->getDBRow('groupItems');
+		return $row ? $row['lastModifiedByUserID'] : false;
 	}
 	
 	
@@ -2447,6 +2484,7 @@ class Zotero_Item extends Zotero_DataObject {
 		}
 		
 		$this->finalizeSave($env);
+		$this->dbRows = [];
 		
 		if ($isNew) {
 			Zotero_Notifier::trigger('add', 'item', $this->_libraryID . "/" . $this->_key);
@@ -2717,10 +2755,16 @@ class Zotero_Item extends Zotero_DataObject {
 			return false;
 		}
 		
-		$col = $Type == 'Annotation' ? 'parentItemID' : 'sourceItemID';
-		$sql = "SELECT $col FROM item{$Type}s WHERE itemID=?";
-		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$sourceItemID = Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		if ($Type == 'Attachment') {
+			$row = $this->getDBRow('itemAttachments');
+			$sourceItemID = $row ? $row['sourceItemID'] : false;
+		}
+		else {
+			$col = $Type == 'Annotation' ? 'parentItemID' : 'sourceItemID';
+			$sql = "SELECT $col FROM item{$Type}s WHERE itemID=?";
+			$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
+			$sourceItemID = Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		}
 		
 		if (!$sourceItemID) {
 			$sourceItemID = false;
@@ -3142,11 +3186,8 @@ class Zotero_Item extends Zotero_DataObject {
 			return null;
 		}
 		
-		// Return ENUM as 0-index integer
-		$sql = "SELECT linkMode - 1 FROM itemAttachments WHERE itemID=?";
-		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		// DEBUG: why is this returned as a float without the cast?
-		$linkMode = (int) Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		$row = $this->getDBRow('itemAttachments');
+		$linkMode = (int) ($row ? $row['linkMode'] : false);
 		return $this->attachmentData['linkMode'] = Zotero_Attachments::linkModeNumberToName($linkMode);
 	}
 	
@@ -3167,9 +3208,8 @@ class Zotero_Item extends Zotero_DataObject {
 			return '';
 		}
 		
-		$sql = "SELECT mimeType FROM itemAttachments WHERE itemID=?";
-		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$mimeType = Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		$row = $this->getDBRow('itemAttachments');
+		$mimeType = $row ? $row['mimeType'] : false;
 		if (!$mimeType) {
 			$mimeType = '';
 		}
@@ -3201,9 +3241,8 @@ class Zotero_Item extends Zotero_DataObject {
 			return '';
 		}
 		
-		$sql = "SELECT charsetID FROM itemAttachments WHERE itemID=?";
-		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$charset = Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		$row = $this->getDBRow('itemAttachments');
+		$charset = $row ? $row['charsetID'] : false;
 		if ($charset) {
 			$charset = Zotero_CharacterSets::getName($charset);
 		}
@@ -3280,9 +3319,8 @@ class Zotero_Item extends Zotero_DataObject {
 			return $defaultType == 'string' ? '' : null;
 		}
 		
-		$sql = "SELECT $field FROM itemAttachments WHERE itemID=?";
-		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$val = Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		$row = $this->getDBRow('itemAttachments');
+		$val = $row ? $row[$field] : false;
 		
 		if ($defaultType == 'string') {
 			if (!$val) {
@@ -3539,9 +3577,8 @@ class Zotero_Item extends Zotero_DataObject {
 			return null;
 		}
 
-		$sql = "SELECT $field FROM itemAnnotations WHERE itemID=?";
-		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$value = Zotero_DB::valueQueryFromStatement($stmt, $this->id);
+		$row = $this->getDBRow('itemAnnotations');
+		$value = $row ? $row[$field] : false;
 		$this->dataSources['annotation.' . $field] = 'db';
 		if ($value === false) {
 			$value = '';
