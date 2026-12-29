@@ -164,18 +164,18 @@ class Zotero_Items {
 			}
 		}
 		
-		// For 'q' we need the note; for sorting by title, we need the note title
-		if (!empty($params['q']) || $titleSort) {
-			$sql .= "LEFT JOIN itemNotes INo ON (INo.itemID=I.itemID) ";
-		}
-		
-		// Pull in titles
 		if (!empty($params['q']) || $titleSort) {
 			$titleFieldIDs = array_merge(
 				array(Zotero_ItemFields::getID('title')),
 				Zotero_ItemFields::getTypeFieldsFromBase('title')
 			);
-			$sql .= "LEFT JOIN itemData IDT ON (IDT.itemID=I.itemID AND IDT.fieldID IN "
+		}
+		
+		// Pull in the item's own title and note title for 'q' and for sorting by title. In /top mode,
+		// sorting uses the parent item's titles, which are joined separately below.
+		if (!empty($params['q']) || ($titleSort && !$onlyTopLevel)) {
+			$sql .= "LEFT JOIN itemNotes INo ON (INo.itemID=I.itemID) "
+				. "LEFT JOIN itemData IDT ON (IDT.itemID=I.itemID AND IDT.fieldID IN "
 				. "(" . implode(',', $titleFieldIDs) . ")) ";
 		}
 		
