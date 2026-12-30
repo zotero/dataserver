@@ -25,6 +25,7 @@
 */
 
 class Zotero_ItemTypes {
+	private static $allLoaded = false;
 	private static $typeIDs = array();
 	private static $typeNames = array();
 	private static $customTypeCheck = array();
@@ -34,9 +35,33 @@ class Zotero_ItemTypes {
 	];
 	
 	
+	/**
+	 * Load the ids and names of all item types into the local caches with a single lookup
+	 */
+	private static function loadAll() {
+		self::$allLoaded = true;
+		
+		$cacheKey = "itemTypeNames_" . \Zotero\Schema::getVersion();
+		$names = Z_Core::$MC->get($cacheKey);
+		if (!$names) {
+			$rows = Zotero_DB::query("SELECT itemTypeID AS id, itemTypeName AS name FROM itemTypes");
+			$names = array_column($rows, 'name', 'id');
+			Z_Core::$MC->set($cacheKey, $names, 3600);
+		}
+		foreach ($names as $id => $name) {
+			self::$typeIDs[$id] = self::$typeIDs[$name] = $id;
+			self::$typeNames[$id] = self::$typeNames[$name] = $name;
+		}
+	}
+	
+	
 	public static function getID($typeOrTypeID) {
 		if (!$typeOrTypeID) {
 			throw new Exception("An item type id or name must be provided");
+		}
+		
+		if (!self::$allLoaded) {
+			self::loadAll();
 		}
 		
 		if (isset(self::$typeIDs[$typeOrTypeID])) {
@@ -65,6 +90,10 @@ class Zotero_ItemTypes {
 	public static function getName($typeOrTypeID) {
 		if (!$typeOrTypeID) {
 			throw new Exception("An item type id or name must be provided");
+		}
+		
+		if (!self::$allLoaded) {
+			self::loadAll();
 		}
 		
 		if (isset(self::$typeNames[$typeOrTypeID])) {

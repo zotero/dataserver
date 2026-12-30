@@ -30,6 +30,7 @@ class Zotero_ItemFields {
 	private static $customFieldCheck = array();
 	
 	// Caches
+	private static $allLoaded = false;
 	private static $fieldIDCache = array();
 	private static $fieldNameCache = array();
 	private static $cachedSchemaVersions = [];
@@ -41,8 +42,30 @@ class Zotero_ItemFields {
 	private static $typeFieldNamesByBaseCache = array();
 	
 	
+	/**
+	 * Load the ids and names of all fields into the local caches with a single lookup
+	 */
+	private static function loadAll() {
+		self::$allLoaded = true;
+		
+		$cacheKey = "itemFieldNames_" . \Zotero\Schema::getVersion();
+		$names = Z_Core::$MC->get($cacheKey);
+		if (!$names) {
+			$rows = Zotero_DB::query("SELECT fieldID AS id, fieldName AS name FROM fields");
+			$names = array_column($rows, 'name', 'id');
+			Z_Core::$MC->set($cacheKey, $names, 3600);
+		}
+		foreach ($names as $id => $name) {
+			self::$fieldIDCache[$id] = self::$fieldIDCache[$name] = $id;
+			self::$fieldNameCache[$id] = self::$fieldNameCache[$name] = $name;
+		}
+	}
+	
+	
 	public static function getID($fieldOrFieldID) {
-		// TODO: batch load
+		if (!self::$allLoaded) {
+			self::loadAll();
+		}
 		
 		if (isset(self::$fieldIDCache[$fieldOrFieldID])) {
 			return self::$fieldIDCache[$fieldOrFieldID];
@@ -68,6 +91,10 @@ class Zotero_ItemFields {
 	
 	
 	public static function getName($fieldOrFieldID) {
+		if (!self::$allLoaded) {
+			self::loadAll();
+		}
+		
 		if (isset(self::$fieldNameCache[$fieldOrFieldID])) {
 			return self::$fieldNameCache[$fieldOrFieldID];
 		}
