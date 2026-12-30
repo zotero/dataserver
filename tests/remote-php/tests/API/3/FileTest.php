@@ -1612,6 +1612,7 @@ class FileTests extends APITests {
 		$this->assertEquals('application/json', $json['links']['attachment']['type']);
 		$this->assertEquals('application/pdf', $json['links']['attachment']['attachmentType']);
 		$this->assertEquals($size, $json['links']['attachment']['attachmentSize']);
+		$this->assertEquals('imported_file', $json['links']['attachment']['attachmentLinkMode']);
 	}
 	
 	
@@ -1713,6 +1714,7 @@ class FileTests extends APITests {
 		$this->assertEquals('application/json', $json['links']['attachment']['type']);
 		$this->assertEquals('text/html', $json['links']['attachment']['attachmentType']);
 		$this->assertArrayNotHasKey('attachmentSize', $json['links']['attachment']);
+		$this->assertEquals('imported_url', $json['links']['attachment']['attachmentLinkMode']);
 	}
 	
 	

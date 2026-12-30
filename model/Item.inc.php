@@ -4205,7 +4205,8 @@ class Zotero_Item extends Zotero_DataObject {
 						$bestAttachmentDetails = [
 							'key' => Zotero_API::getItemURI($bestAttachment),
 							'type' => 'application/json',
-							'attachmentType' => $bestAttachment->attachmentContentType
+							'attachmentType' => $bestAttachment->attachmentContentType,
+							'attachmentLinkMode' => $bestAttachment->attachmentLinkMode
 						];
 						$bestAttachmentDetails['attachmentSize'] = $dd['size'] ?? false;
 					}
@@ -4404,6 +4405,9 @@ class Zotero_Item extends Zotero_DataObject {
 			}
 			if (!empty($details['attachmentSize'])) {
 				$json['links']['attachment']['attachmentSize'] = $details['attachmentSize'];
+			}
+			if (!empty($details['attachmentLinkMode'])) {
+				$json['links']['attachment']['attachmentLinkMode'] = $details['attachmentLinkMode'];
 			}
 		}
 		
