@@ -26,6 +26,7 @@
 
 class Zotero_Groups {
 	private static $groups = array();
+	private static $groupIDsByLibraryID = [];
 	
 	public static function get($groupID, $skipExistsCheck=false) {
 		if (!$groupID) {
@@ -398,9 +399,14 @@ class Zotero_Groups {
 	
 	
 	public static function getGroupIDFromLibraryID($libraryID) {
+		if (isset(self::$groupIDsByLibraryID[$libraryID])) {
+			return self::$groupIDsByLibraryID[$libraryID];
+		}
+		
 		$cacheKey = 'libraryGroupID_' . $libraryID;
 		$groupID = Z_Core::$MC->get($cacheKey);
 		if ($groupID) {
+			self::$groupIDsByLibraryID[$libraryID] = $groupID;
 			return $groupID;
 		}
 		$sql = "SELECT groupID FROM `groups` WHERE libraryID=?";
@@ -408,6 +414,7 @@ class Zotero_Groups {
 		if (!$groupID) {
 			trigger_error("Group with libraryID $libraryID does not exist", E_USER_ERROR);
 		}
+		self::$groupIDsByLibraryID[$libraryID] = $groupID;
 		Z_Core::$MC->set($cacheKey, $groupID);
 		return $groupID;
 	}
