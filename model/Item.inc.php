@@ -4239,26 +4239,16 @@ class Zotero_Item extends Zotero_DataObject {
 	}
 	
 	
-	public function toResponseJSON(array $requestParams, Zotero_Permissions $permissions, $sharedData=null) {
-		$t = microtime(true);
-		
-		if (!$this->loaded['primaryData']) {
-			$this->loadPrimaryData();
-		}
-		if (!$this->loaded['itemData']) {
-			$this->loadItemData();
-		}
-		
-		// Uncached stuff or parts of the cache key
-		$version = $this->version;
-		$parent = $this->getSource();
-		$isRegularItem = !$parent && $this->isRegularItem();
-		$isPublications = $requestParams['publications'];
-		
-		$props = $this->getUncachedResponseProps($requestParams, $permissions);
+	/**
+	 * Get the memcached key for this item's response JSON
+	 *
+	 * @param array $requestParams
+	 * @param array $props - Properties from getUncachedResponseProps()
+	 * @return string
+	 */
+	public function getResponseJSONCacheKey(array $requestParams, array $props) {
 		$bestAttachmentDetails = $props['bestAttachmentDetails'];
 		$downloadDetails = $props['downloadDetails'];
-		$numChildren = $props['numChildren'];
 		
 		$libraryType = Zotero_Libraries::getType($this->libraryID);
 		
@@ -4278,9 +4268,9 @@ class Zotero_Item extends Zotero_DataObject {
 		);
 
 		$cacheVersion = 8;
-		$cacheKey = "jsonEntry_" . $this->libraryID . "/" . $this->id . "_"
+		return "jsonEntry_" . $this->libraryID . "/" . $this->id . "_"
 			. md5(
-				$version
+				$this->version
 				. json_encode($cachedParams)
 				. ($bestAttachmentDetails ? json_encode($bestAttachmentDetails) : '')
 				. ($downloadDetails ? json_encode($downloadDetails) : '')
@@ -4303,8 +4293,44 @@ class Zotero_Item extends Zotero_DataObject {
 					&& isset(Z_CONFIG::$CACHE_VERSION_BIB))
 				? "_" . Z_CONFIG::$CACHE_VERSION_BIB
 				: "");
+	}
+	
+	
+	/**
+	 * @param array $requestParams
+	 * @param Zotero_Permissions $permissions
+	 * @param array|null $sharedData - Data retrieved for multiple items at once, keyed by type and then
+	 *     by libraryID/key. 'cachedJSON' is from Zotero_Items::getCachedResponseJSON().
+	 */
+	public function toResponseJSON(array $requestParams, Zotero_Permissions $permissions, $sharedData=null) {
+		$t = microtime(true);
 		
-		$cached = Z_Core::$MC->get($cacheKey);
+		if (!$this->loaded['primaryData']) {
+			$this->loadPrimaryData();
+		}
+		if (!$this->loaded['itemData']) {
+			$this->loadItemData();
+		}
+		
+		// Uncached stuff or parts of the cache key
+		$version = $this->version;
+		$parent = $this->getSource();
+		$isRegularItem = !$parent && $this->isRegularItem();
+		$isPublications = $requestParams['publications'];
+		
+		$shared = $sharedData['cachedJSON'][$this->libraryID . "/" . $this->key] ?? null;
+		if ($shared) {
+			['props' => $props, 'cacheKey' => $cacheKey, 'json' => $cached] = $shared;
+		}
+		else {
+			$props = $this->getUncachedResponseProps($requestParams, $permissions);
+			$cacheKey = $this->getResponseJSONCacheKey($requestParams, $props);
+			$cached = Z_Core::$MC->get($cacheKey);
+		}
+		$bestAttachmentDetails = $props['bestAttachmentDetails'];
+		$downloadDetails = $props['downloadDetails'];
+		$numChildren = $props['numChildren'];
+		
 		if ($cached) {
 			if ($isRegularItem
 					|| $this->isNote()

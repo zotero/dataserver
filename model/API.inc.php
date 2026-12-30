@@ -1130,13 +1130,17 @@ class Zotero_API {
 	// JSON processing
 	//
 	public static function createJSONResponse($entries, array $queryParams, ?Zotero_Permissions $permissions=null) {
+		$sharedData = null;
 		if (($entries[0] ?? null) instanceof Zotero_Item) {
 			Zotero_Items::preloadResponseData($entries, $queryParams, $permissions);
+			$sharedData = [
+				'cachedJSON' => Zotero_Items::getCachedResponseJSON($entries, $queryParams, $permissions)
+			];
 		}
 		
 		$json = [];
 		foreach ($entries as $entry) {
-			$json[] = $entry->toResponseJSON($queryParams, $permissions);
+			$json[] = $entry->toResponseJSON($queryParams, $permissions, $sharedData);
 		}
 		return $json;
 	}

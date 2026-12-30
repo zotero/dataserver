@@ -972,6 +972,34 @@ class Zotero_Items {
 	
 	
 	/**
+	 * Get the cached response JSON for multiple items with a single memcached request
+	 *
+	 * @param Zotero_Item[] $items
+	 * @param array $requestParams
+	 * @param Zotero_Permissions $permissions
+	 * @return array - Data for Zotero_Item::toResponseJSON(), keyed by libraryID/key: 'props' from
+	 *     getUncachedResponseProps(), 'cacheKey', and 'json', which is false if not cached
+	 */
+	public static function getCachedResponseJSON(
+		array $items, array $requestParams, Zotero_Permissions $permissions
+	) {
+		$data = [];
+		foreach ($items as $item) {
+			$props = $item->getUncachedResponseProps($requestParams, $permissions);
+			$data[$item->libraryID . "/" . $item->key] = [
+				'props' => $props,
+				'cacheKey' => $item->getResponseJSONCacheKey($requestParams, $props)
+			];
+		}
+		$cached = Z_Core::$MC->get(array_column($data, 'cacheKey')) ?: [];
+		foreach ($data as $key => ['cacheKey' => $cacheKey]) {
+			$data[$key]['json'] = $cached[$cacheKey] ?? false;
+		}
+		return $data;
+	}
+	
+	
+	/**
 	 * @param int $libraryID
 	 * @param Zotero_Item[] $items - Items keyed by itemID
 	 * @param array $requestParams
