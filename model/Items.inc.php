@@ -39,6 +39,19 @@ class Zotero_Items {
 		'version' => 'O.version'
 	];
 	
+	// Settings for caching in search(), with times in seconds
+	//
+	// Increment the version when changing which items search() returns or their order. To clear cached
+	// searches without a code change, increment Z_CONFIG::$CACHE_VERSION_ITEM_SEARCH.
+	private const SEARCH_CACHE_VERSION = 1;
+	private const SEARCH_CACHE_TIME = 86400;
+	private const SEARCH_CACHE_LOCK_TIME = 60;
+	private const SEARCH_CACHE_MAX_WAIT = 30;
+	// Number of item ids in each chunk of a cached list. Each id is 8 bytes, and memcached entries are
+	// limited to 1 MB, but chunks are kept well below that, since getting a single page of results
+	// requires loading the whole chunk that contains it.
+	private const SEARCH_CACHE_CHUNK_SIZE = 10000;
+	
 	public static $maxDataValueLength = 65535;
 	public static $maxAnnotationTextLength = 7500;
 	public static $maxAnnotationPageLabelLength = 50;
@@ -65,7 +78,39 @@ class Zotero_Items {
 	}
 	
 	
-	public static function search($libraryID, $onlyTopLevel = false, array $params = [], ?Zotero_Permissions $permissions = null) {
+	/**
+	 * Search for items, reusing the list of matching items from an earlier search if the library hasn't
+	 * changed since then
+	 *
+	 * The cached list includes all matching items, regardless of 'start' and 'limit', so it can be used
+	 * for any range of results. It contains only item ids, so it can also be used for any 'format' other
+	 * than 'versions'.
+	 */
+	public static function search(
+		$libraryID, $onlyTopLevel = false, array $params = [], ?Zotero_Permissions $permissions = null
+	) {
+		$results = self::canCacheSearch($libraryID, $params)
+			? self::getCachedSearchItemIDs($libraryID, $onlyTopLevel, $params, $permissions)
+			: false;
+		if (!$results) {
+			return self::searchUncached($libraryID, $onlyTopLevel, $params, $permissions);
+		}
+		
+		$itemIDs = $results['results'];
+		if ($itemIDs) {
+			$results['results'] = match ($params['format']) {
+				'ids' => $itemIDs,
+				'keys' => self::getKeysFromIDs($libraryID, $itemIDs),
+				default => self::get($libraryID, $itemIDs)
+			};
+		}
+		return $results;
+	}
+	
+	
+	private static function searchUncached(
+		$libraryID, $onlyTopLevel, array $params, ?Zotero_Permissions $permissions
+	) {
 		$rnd = "_" . uniqid($libraryID . "_");
 		
 		$results = array('results' => array(), 'total' => 0);
@@ -672,6 +717,227 @@ class Zotero_Items {
 		}
 		
 		return $results;
+	}
+	
+	
+	private static function canCacheSearch($libraryID, array $params) {
+		return !empty(Z_CONFIG::$CACHE_ENABLED_ITEM_SEARCH)
+			// Library was updated during this request, and lists are cached for the library version from
+			// the beginning of the request
+			&& Zotero_Libraries::getUpdatedVersion($libraryID)
+				== Zotero_Libraries::getOriginalVersion($libraryID)
+			// Needs item versions, and is mostly used with 'since'
+			&& $params['format'] != 'versions'
+			// Different for nearly every request
+			&& empty($params['since'])
+			&& empty($params['sincetime'])
+			// Already limited to specific items
+			&& empty($params['itemKey'])
+			&& empty($params['itemIDs'])
+			// The full-text index is updated separately from the library version
+			&& empty($params['q'])
+			// Usernames can change without the library version changing
+			&& ($params['sort'] ?? null) != 'addedBy';
+	}
+	
+	
+	/**
+	 * Get the ids of the items on the requested page of a search, from the cache if possible
+	 *
+	 * If another request is already running the same search, wait for its results.
+	 *
+	 * @return array|false - Array with 'results' (int[]) and 'total', or false if the list isn't
+	 *     available and searchUncached() should be used instead
+	 */
+	private static function getCachedSearchItemIDs(
+		$libraryID, $onlyTopLevel, array $params, ?Zotero_Permissions $permissions
+	) {
+		$cacheKey = self::getSearchCacheKey($libraryID, $onlyTopLevel, $params, $permissions);
+		$lockKey = $cacheKey . "_lock";
+		$start = !empty($params['start']) ? $params['start'] : 0;
+		$limit = !empty($params['limit']) ? $params['limit'] : null;
+		// As in searchUncached(), 'start' is ignored without 'limit'
+		if (!$limit) {
+			$start = 0;
+		}
+		
+		// Run the search for all items, cache the list, and return the requested page
+		$searchAndCache = function () use (
+			$libraryID, $onlyTopLevel, $params, $permissions, $cacheKey, $start, $limit
+		) {
+			$params['format'] = 'ids';
+			$params['start'] = 0;
+			$params['limit'] = 0;
+			$itemIDs = array_map(
+				'intval',
+				self::searchUncached($libraryID, $onlyTopLevel, $params, $permissions)['results']
+			);
+			self::setCachedSearch($cacheKey, $itemIDs);
+			return [
+				'results' => array_slice($itemIDs, $start, $limit),
+				'total' => sizeOf($itemIDs)
+			];
+		};
+		
+		$waitUntil = microtime(true) + self::SEARCH_CACHE_MAX_WAIT;
+		$locked = false;
+		while (true) {
+			$cached = self::getCachedSearch($cacheKey, $start, $limit);
+			if ($cached) {
+				StatsD::increment("memcached.items.search.hit");
+				
+				// Periodically compare the cached list to a new search. This needs a read snapshot,
+				// since otherwise the library could have changed since its version was read.
+				if (Zotero_DB::isReadSnapshotActive() && Z_Core::probability(100)) {
+					$new = $searchAndCache();
+					if ($new !== $cached) {
+						StatsD::increment("memcached.items.search.mismatch");
+						Z_Core::logError("Cached item search does not match for library $libraryID "
+							. "[{$_SERVER['REQUEST_URI']}]");
+						return $new;
+					}
+				}
+				return $cached;
+			}
+			
+			$locked = Z_Core::$MC->add($lockKey, 1, self::SEARCH_CACHE_LOCK_TIME);
+			// If there's no lock after failing to add one, either it was just released or memcached
+			// isn't available, so don't wait
+			if ($locked || !Z_Core::$MC->get($lockKey)) {
+				break;
+			}
+			if (microtime(true) > $waitUntil) {
+				StatsD::increment("memcached.items.search.timeout");
+				return false;
+			}
+			usleep(100000);
+		}
+		
+		StatsD::increment("memcached.items.search.miss");
+		try {
+			return $searchAndCache();
+		}
+		finally {
+			if ($locked) {
+				Z_Core::$MC->delete($lockKey);
+			}
+		}
+	}
+	
+	
+	/**
+	 * Get a range of item ids from a cached list, reading only the chunks that contain it
+	 *
+	 * Each chunk begins with the total number of items in the list, so a separate entry isn't needed.
+	 *
+	 * @return array|false - Array with 'results' (int[]) and 'total', or false if not fully cached
+	 */
+	private static function getCachedSearch($cacheKey, $start, $limit) {
+		$chunks = [];
+		$loadChunks = function ($indexes) use ($cacheKey, &$chunks) {
+			$keys = [];
+			foreach ($indexes as $i) {
+				if (!isset($chunks[$i])) {
+					$keys[$i] = $cacheKey . "_" . $i;
+				}
+			}
+			if (!$keys) {
+				return true;
+			}
+			$values = Z_Core::$MC->get(array_values($keys)) ?: [];
+			foreach ($keys as $i => $key) {
+				if (isset($values[$key])) {
+					$chunks[$i] = $values[$key];
+				}
+			}
+			return sizeOf(array_intersect_key($chunks, $keys)) == sizeOf($keys);
+		};
+		
+		// Any chunk has the total, but 'start' can be past the end of the list, so fall back to the
+		// first one, which always exists
+		$firstChunk = intdiv($start, self::SEARCH_CACHE_CHUNK_SIZE);
+		if (!$loadChunks([$firstChunk]) && (!$firstChunk || !$loadChunks([0]))) {
+			return false;
+		}
+		// The total is the first 8-byte integer in the chunk (and unpack() results start at 1)
+		$total = unpack('P', $chunks[$firstChunk] ?? $chunks[0])[1];
+		$end = $limit ? min($start + $limit, $total) : $total;
+		if ($start >= $end) {
+			return ['results' => [], 'total' => $total];
+		}
+		
+		$indexes = range($firstChunk, intdiv($end - 1, self::SEARCH_CACHE_CHUNK_SIZE));
+		if (!$loadChunks($indexes)) {
+			return false;
+		}
+		$data = implode('', array_map(fn($i) => substr($chunks[$i], 8), $indexes));
+		$offset = ($start - $firstChunk * self::SEARCH_CACHE_CHUNK_SIZE) * 8;
+		return [
+			'results' => array_values(unpack('P*', substr($data, $offset, ($end - $start) * 8))),
+			'total' => $total
+		];
+	}
+	
+	
+	private static function setCachedSearch($cacheKey, array $itemIDs) {
+		$total = sizeOf($itemIDs);
+		// Even an empty list has one chunk
+		foreach (array_chunk($itemIDs, self::SEARCH_CACHE_CHUNK_SIZE) ?: [[]] as $i => $chunk) {
+			Z_Core::$MC->set(
+				$cacheKey . "_" . $i, pack('P*', $total, ...$chunk), self::SEARCH_CACHE_TIME
+			);
+		}
+	}
+	
+	
+	private static function getSearchCacheKey(
+		$libraryID, $onlyTopLevel, array $params, ?Zotero_Permissions $permissions
+	) {
+		// Use all parameters except those that don't affect which items match or their order, so that
+		// any other parameter results in a separate list
+		$params = array_diff_key($params, array_flip([
+			'v', 'schemaVersion', 'format', 'include', 'content', 'style', 'css', 'linkwrap', 'locale',
+			'start', 'limit'
+		]));
+		ksort($params);
+		
+		return "itemSearch_" . $libraryID . "_" . md5(serialize([
+			self::SEARCH_CACHE_VERSION,
+			Z_CONFIG::$CACHE_VERSION_ITEM_SEARCH ?? null,
+			Zotero_Libraries::getOriginalVersion($libraryID),
+			Zotero_Shards::getByLibraryID($libraryID),
+			// Fields used for sorting can change in schema updates
+			\Zotero\Schema::getVersion(),
+			(bool) $onlyTopLevel,
+			!$permissions || $permissions->canAccess($libraryID, 'notes'),
+			$params
+		]));
+	}
+	
+	
+	/**
+	 * Get item keys in the same order as the passed ids
+	 */
+	private static function getKeysFromIDs($libraryID, array $itemIDs) {
+		$shardID = Zotero_Shards::getByLibraryID($libraryID);
+		$keys = [];
+		foreach (array_chunk($itemIDs, 5000) as $chunk) {
+			$rows = Zotero_DB::query(
+				"SELECT itemID, `key` FROM items WHERE itemID IN (" . implode(',', $chunk) . ")",
+				false,
+				$shardID,
+				['cache' => false]
+			);
+			$chunkKeys = array_column($rows ?: [], 'key', 'itemID');
+			foreach ($chunk as $itemID) {
+				// Sorting by item type doesn't use a read snapshot, so an item could have just been
+				// deleted
+				if (isset($chunkKeys[$itemID])) {
+					$keys[] = $chunkKeys[$itemID];
+				}
+			}
+		}
+		return $keys;
 	}
 	
 	
