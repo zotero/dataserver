@@ -4388,7 +4388,7 @@ class Zotero_Item extends Zotero_DataObject {
 
 			// When serving from cache, return early unless we're doing a periodic comparison
 			if (!empty(Z_CONFIG::$CACHE_ENABLED_ITEM_RESPONSE_JSON)
-					&& !Z_Core::probability(10)) {
+					&& !Z_Core::probability(100)) {
 				// Keep in sync with 'library' assignment below
 				$cached['library'] = Zotero_Libraries::toJSON($this->libraryID);
 				unset($cached['_cachedBy']);
