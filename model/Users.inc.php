@@ -188,8 +188,10 @@ class Zotero_Users {
 			$username = $wwwUsername;
 		}
 		
-		self::$usernamesByID[$userID] = $username;
-		Z_Core::$MC->set($cacheKey, $username, 43200);
+		// Empty usernames aren't used from the cache
+		if ($username) {
+			self::setUsernameCached($userID, $username, false);
+		}
 		
 		return $username;
 	}
@@ -227,10 +229,15 @@ class Zotero_Users {
 		if (!$name) {
 			$name = '';
 		}
-		self::$realNamesByID[$userID] = $name;
-		Z_Core::$MC->set($cacheKey, $name, 43200);
+		self::setRealNameCached($userID, $name, false);
 		
 		return $name;
+	}
+	
+	
+	private static function setRealNameCached($userID, $name, $overwrite) {
+		self::$realNamesByID[$userID] = $name;
+		self::setCached("userRealNameByID2_" . $userID, $name, 43200, $overwrite);
 	}
 	
 	
@@ -387,9 +394,65 @@ class Zotero_Users {
 			]
 		);
 		
+		self::setUsernameCached($userID, $username, true);
+	}
+	
+	
+	private static function setUsernameCached($userID, $username, $overwrite) {
 		self::$usernamesByID[$userID] = $username;
-		$cacheKey = "usernameByID_" . $userID;
-		Z_Core::$MC->set($cacheKey, $username, 43200);
+		self::setCached("usernameByID_" . $userID, $username, 43200, $overwrite);
+	}
+	
+	
+	/**
+	 * Cache a value from the website
+	 *
+	 * Values from the website's replica might be out of date, so they shouldn't overwrite a value
+	 * that refreshFromWWW() cached in the meantime.
+	 */
+	private static function setCached($cacheKey, $value, $expiration, $overwrite) {
+		if ($overwrite) {
+			Z_Core::$MC->set($cacheKey, $value, $expiration);
+		}
+		else {
+			Z_Core::$MC->add($cacheKey, $value, $expiration);
+		}
+	}
+	
+	
+	/**
+	 * Update stored and cached data for a user -- username, real name, and whether the user is
+	 * banned -- from the website
+	 *
+	 * This reads from the website's primary database, since a change that was just made might not
+	 * be on the replica yet.
+	 *
+	 * @param int $userID
+	 * @throws Exception with code Z_ERROR_USER_NOT_FOUND if the user doesn't exist on the website
+	 */
+	public static function refreshFromWWW($userID) {
+		$sql = "SELECT username, role FROM users WHERE userID=?";
+		$row = Zotero_WWW_DB_1::rowQuery($sql, $userID);
+		$sql = "SELECT metaValue FROM users_meta WHERE userID=? AND metaKey='profile_realname'";
+		$realName = Zotero_WWW_DB_1::valueQuery($sql, $userID) ?: '';
+		$sql = "SELECT COUNT(*) FROM GDN_User WHERE UserID=? AND Banned=1";
+		$banned = !!Zotero_WWW_DB_1::valueQuery($sql, $userID);
+		Zotero_WWW_DB_1::close();
+		
+		if (!$row) {
+			throw new Exception("User $userID not found", Z_ERROR_USER_NOT_FOUND);
+		}
+		$username = $row['username'];
+		
+		// Users who haven't synced may not exist in our DB
+		if ($row['role'] != 'deleted' && self::exists($userID)) {
+			self::updateUsername($userID, $username);
+		}
+		else {
+			self::setUsernameCached($userID, $username, true);
+		}
+		self::setRealNameCached($userID, $realName, true);
+		self::setValidUserCached($userID, !$banned, true);
 	}
 	
 	
@@ -597,10 +660,9 @@ class Zotero_Users {
 		return $valid;
 	}
 	
-	private static function setValidUserCached($userID, $valid) {
+	private static function setValidUserCached($userID, $valid, $overwrite) {
 		self::$validUsers[$userID] = $valid ? 1 : 0;
-		$cacheKey = "validUser_" . $userID;
-		Z_Core::$MC->set($cacheKey, $valid ? 1 : 0, 300);
+		self::setCached("validUser_" . $userID, $valid ? 1 : 0, 300, $overwrite);
 	}
 	
 	
@@ -644,13 +706,13 @@ class Zotero_Users {
 			
 			// Cache invalid users
 			foreach ($invalidUserIDs as $userID) {
-				self::setValidUserCached($userID, false);
+				self::setValidUserCached($userID, false, false);
 			}
 		}
 		
 		// Cache valid users
 		foreach ($userIDs as $userID) {
-			self::setValidUserCached($userID, true);
+			self::setValidUserCached($userID, true, false);
 		}
 		
 		return $userIDs;

@@ -95,6 +95,11 @@ $router->map('/keys/sessions/complete', ['controller' => 'LoginSessions', 'actio
 $router->map('/keys/sessions/:objectKey/info', ['controller' => 'LoginSessions', 'action' => 'info']);
 $router->map('/keys/sessions/:objectKey', ['controller' => 'LoginSessions', 'action' => 'sessions']);
 
+// Refresh of user data after a change on the website
+//
+// This uses objectID because requests with an objectUserID are rejected for banned users.
+$router->map('/users/i:objectID/refresh', ['controller' => 'Users', 'action' => 'refresh']);
+
 // One-time tokens for opening web pages from the client
 $router->map('/users/i:objectUserID/websession', ['controller' => 'WebSessions', 'action' => 'create']);
 $router->map('/websession/redeem', ['controller' => 'WebSessions', 'action' => 'redeem']);

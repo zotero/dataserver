@@ -180,6 +180,7 @@ class ApiController extends Controller {
 					&& !in_array($this->action, array(
 						'clear',
 						'removestoragefiles',
+						'refresh',
 						'itemContent',
 						'sessions'))) {
 				$this->e400("$this->method data not provided");
