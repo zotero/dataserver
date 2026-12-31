@@ -1133,9 +1133,16 @@ class Zotero_API {
 		$sharedData = null;
 		if (($entries[0] ?? null) instanceof Zotero_Item) {
 			Zotero_Items::preloadResponseData($entries, $queryParams, $permissions);
-			$sharedData = [
-				'cachedJSON' => Zotero_Items::getCachedResponseJSON($entries, $queryParams, $permissions)
-			];
+			$cachedJSON = Zotero_Items::getCachedResponseJSON($entries, $queryParams, $permissions);
+			$sharedData = ['cachedJSON' => $cachedJSON];
+			
+			$uncached = $entries;
+			if (!empty(Z_CONFIG::$CACHE_ENABLED_ITEM_RESPONSE_JSON)) {
+				$uncached = array_filter($entries, function ($item) use ($cachedJSON) {
+					return !$cachedJSON[$item->libraryID . "/" . $item->key]['json'];
+				});
+			}
+			Zotero_Items::preloadUncachedResponseData($uncached, $queryParams);
 		}
 		
 		$json = [];

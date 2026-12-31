@@ -91,6 +91,7 @@ class Zotero_Item extends Zotero_DataObject {
 	// Set by setPreloadedData()
 	private $bestAttachment = null;
 	private $storageFile = null;
+	private $tagIDs = null;
 	
 	// Track where data was loaded from for cache mismatch debugging
 	private $dataSources = [];
@@ -560,6 +561,7 @@ class Zotero_Item extends Zotero_DataObject {
 		$this->dbRows = [];
 		$this->bestAttachment = null;
 		$this->storageFile = null;
+		$this->tagIDs = null;
 	}
 	
 	
@@ -3838,9 +3840,13 @@ class Zotero_Item extends Zotero_DataObject {
 			return array();
 		}
 		
-		$sql = "SELECT tagID FROM tags JOIN itemTags USING (tagID)
-				WHERE itemID=? ORDER BY name";
-		$tagIDs = Zotero_DB::columnQuery($sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID));
+		$tagIDs = $this->tagIDs;
+		if ($tagIDs === null) {
+			// Keep the order in sync with Zotero_Items::preloadUncachedResponseData()
+			$sql = "SELECT tagID FROM tags JOIN itemTags USING (tagID)
+					WHERE itemID=? ORDER BY name, tagID";
+			$tagIDs = Zotero_DB::columnQuery($sql, $this->id, Zotero_Shards::getByLibraryID($this->libraryID));
+		}
 		if (!$tagIDs) {
 			return array();
 		}
@@ -5123,14 +5129,22 @@ class Zotero_Item extends Zotero_DataObject {
 		$sql = "SELECT creatorID, creatorTypeID, orderIndex FROM itemCreators
 				WHERE itemID=? ORDER BY orderIndex";
 		$stmt = Zotero_DB::getStatement($sql, true, Zotero_Shards::getByLibraryID($this->libraryID));
-		$creators = Zotero_DB::queryFromStatement($stmt, $this->id);
-		
+		$this->populateCreators(Zotero_DB::queryFromStatement($stmt, $this->id) ?: []);
+	}
+	
+	
+	/**
+	 * Set creators from itemCreators rows and mark them as loaded
+	 *
+	 * @param array $creators - Rows with 'creatorID', 'creatorTypeID', and 'orderIndex'
+	 */
+	private function populateCreators(array $creators) {
 		$this->creators = [];
 		$this->loaded['creators'] = true;
 		$this->clearChanged('creators');
 		
-		if (!$creators) {
-			return;
+		if (sizeOf($creators) > 1) {
+			Zotero_Creators::preloadPrimaryData($this->libraryID, array_column($creators, 'creatorID'));
 		}
 		
 		foreach ($creators as $creator) {
@@ -5378,7 +5392,8 @@ class Zotero_Item extends Zotero_DataObject {
 	
 	
 	/**
-	 * Fill in data loaded in bulk by Zotero_Items::preloadResponseData()
+	 * Fill in data loaded in bulk by Zotero_Items::preloadResponseData() and
+	 * Zotero_Items::preloadUncachedResponseData()
 	 *
 	 * Data that's already loaded is left alone.
 	 *
@@ -5388,6 +5403,7 @@ class Zotero_Item extends Zotero_DataObject {
 	public function setPreloadedData($type, $data) {
 		switch ($type) {
 			case 'itemAttachments':
+			case 'groupItems':
 				if (!isset($this->dbRows[$type])) {
 					$this->dbRows[$type] = $data;
 				}
@@ -5402,7 +5418,22 @@ class Zotero_Item extends Zotero_DataObject {
 			
 			case 'bestAttachment':
 			case 'storageFile':
+			case 'tagIDs':
 				$this->$type = $data;
+				break;
+			
+			case 'creators':
+				if (!$this->loaded['creators']) {
+					$this->populateCreators($data);
+				}
+				break;
+			
+			case 'deleted':
+				$this->_deleted ??= $data;
+				break;
+			
+			case 'inPublications':
+				$this->inPublications ??= $data;
 				break;
 			
 			case 'numNotes':

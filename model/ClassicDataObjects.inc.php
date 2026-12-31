@@ -216,6 +216,34 @@ class Zotero_ClassicDataObjects {
 	}
 	
 	
+	/**
+	 * Load primary data for multiple objects at once, for use by getPrimaryDataByID()
+	 *
+	 * @param int $libraryID
+	 * @param int[] $ids
+	 */
+	public static function preloadPrimaryData($libraryID, array $ids) {
+		$type = static::field('object');
+		$ids = array_filter(array_unique($ids), function ($id) use ($type, $libraryID) {
+			return !isset(self::$primaryDataByID[$type][$libraryID][$id]);
+		});
+		foreach (array_chunk($ids, 1000) as $chunk) {
+			$sql = self::getPrimaryDataSQL() . "libraryID=? AND " . static::field('id')
+				. " IN (" . implode(',', array_map('intval', $chunk)) . ")";
+			$rows = Zotero_DB::query(
+				$sql,
+				$libraryID,
+				Zotero_Shards::getByLibraryID($libraryID),
+				// The SQL varies with the number of ids, so don't keep the statement
+				['cache' => false]
+			);
+			foreach ($rows ?: [] as $row) {
+				self::cachePrimaryData($row);
+			}
+		}
+	}
+	
+	
 	public static function getPrimaryDataByKey($libraryID, $key) {
 		$type = static::field('object');
 		$keyField = static::field('key');

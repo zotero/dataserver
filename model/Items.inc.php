@@ -1008,21 +1008,7 @@ class Zotero_Items {
 	private static function preloadResponseDataForLibrary(
 		$libraryID, array $items, array $requestParams, Zotero_Permissions $permissions
 	) {
-		$shardID = Zotero_Shards::getByLibraryID($libraryID);
-		
-		// Run a query on the shard with '%s' replaced by a comma-separated list of the given itemIDs
-		$query = function ($sql, array $itemIDs) use ($shardID) {
-			if (!$itemIDs) {
-				return [];
-			}
-			return Zotero_DB::query(
-				sprintf($sql, implode(',', array_map('intval', $itemIDs))),
-				false,
-				$shardID,
-				// The SQL varies with the number of ids, so don't keep the statement
-				['cache' => false]
-			) ?: [];
-		};
+		$query = self::getItemIDsQueryFunction($libraryID);
 		
 		$itemIDs = array_keys($items);
 		$regularItemIDs = [];
@@ -1144,6 +1130,129 @@ class Zotero_Items {
 		// Items can have thousands of relations, so limit the number loaded at once
 		foreach (array_chunk($items, 25, true) as $chunk) {
 			self::preloadRelations($libraryID, $chunk, $query);
+		}
+	}
+	
+	
+	/**
+	 * Get a function that runs a query on a library's shard, with '%s' in the SQL replaced by a
+	 * comma-separated list of the given itemIDs
+	 *
+	 * @param int $libraryID
+	 * @return callable - Function that takes SQL and an array of itemIDs and returns rows
+	 */
+	private static function getItemIDsQueryFunction($libraryID) {
+		$shardID = Zotero_Shards::getByLibraryID($libraryID);
+		return function ($sql, array $itemIDs) use ($shardID) {
+			if (!$itemIDs) {
+				return [];
+			}
+			return Zotero_DB::query(
+				sprintf($sql, implode(',', array_map('intval', $itemIDs))),
+				false,
+				$shardID,
+				// The SQL varies with the number of ids, so don't keep the statement
+				['cache' => false]
+			) ?: [];
+		};
+	}
+	
+	
+	/**
+	 * Load data that Zotero_Item::toResponseJSON() uses only for items without cached JSON
+	 *
+	 * @param Zotero_Item[] $items - Unmodified items, from one or more libraries
+	 * @param array $requestParams
+	 */
+	public static function preloadUncachedResponseData(array $items, array $requestParams) {
+		$byLibrary = [];
+		foreach ($items as $item) {
+			$byLibrary[$item->libraryID][$item->id] = $item;
+		}
+		foreach ($byLibrary as $libraryID => $libraryItems) {
+			// Nothing to batch
+			if (sizeOf($libraryItems) == 1) {
+				continue;
+			}
+			foreach (array_chunk($libraryItems, 100, true) as $chunk) {
+				self::preloadUncachedResponseDataForLibrary($libraryID, $chunk, $requestParams);
+			}
+		}
+	}
+	
+	
+	/**
+	 * @param int $libraryID
+	 * @param Zotero_Item[] $items - Items keyed by itemID
+	 * @param array $requestParams
+	 */
+	private static function preloadUncachedResponseDataForLibrary(
+		$libraryID, array $items, array $requestParams
+	) {
+		$query = self::getItemIDsQueryFunction($libraryID);
+		$itemIDs = array_keys($items);
+		$libraryType = Zotero_Libraries::getType($libraryID);
+		
+		// Creators
+		$creators = [];
+		foreach ($items as $itemID => $item) {
+			if ($item->isRegularItem()) {
+				$creators[$itemID] = [];
+			}
+		}
+		$sql = "SELECT itemID, creatorID, creatorTypeID, orderIndex FROM itemCreators "
+			. "WHERE itemID IN (%s) ORDER BY orderIndex";
+		$rows = $query($sql, array_keys($creators));
+		Zotero_Creators::preloadPrimaryData($libraryID, array_column($rows, 'creatorID'));
+		foreach ($rows as $row) {
+			$creators[$row['itemID']][] = $row;
+		}
+		foreach ($creators as $itemID => $itemCreators) {
+			$items[$itemID]->setPreloadedData('creators', $itemCreators);
+		}
+		
+		// Users who added and last modified group items
+		if ($libraryType == 'group') {
+			$sql = "SELECT " . Zotero_Item::getDBRowColumns('groupItems')
+				. " FROM groupItems WHERE itemID IN (%s)";
+			$rows = array_column($query($sql, $itemIDs), null, 'itemID');
+			foreach ($items as $itemID => $item) {
+				$item->setPreloadedData('groupItems', $rows[$itemID] ?? false);
+			}
+		}
+		
+		// The rest is only in 'data' and isn't used for publications endpoints
+		if (!in_array('data', $requestParams['include']) || !empty($requestParams['publications'])) {
+			return;
+		}
+		
+		// Trash and My Publications
+		$tables = ['deleted' => 'deletedItems'];
+		// Only user items can be in My Publications
+		if ($libraryType == 'user') {
+			$tables['inPublications'] = 'publicationsItems';
+		}
+		foreach ($tables as $type => $table) {
+			$rows = $query("SELECT itemID FROM $table WHERE itemID IN (%s)", $itemIDs);
+			$rows = array_column($rows, null, 'itemID');
+			foreach ($items as $itemID => $item) {
+				$item->setPreloadedData($type, isset($rows[$itemID]));
+			}
+		}
+		
+		// Tags
+		//
+		// Keep the order in sync with Zotero_Item::getTags()
+		$tagIDs = array_fill_keys($itemIDs, []);
+		$sql = "SELECT itemID, tagID FROM tags JOIN itemTags USING (tagID) "
+			. "WHERE itemID IN (%s) ORDER BY name, tagID";
+		$rows = $query($sql, $itemIDs);
+		Zotero_Tags::preloadPrimaryData($libraryID, array_column($rows, 'tagID'));
+		foreach ($rows as $row) {
+			$tagIDs[$row['itemID']][] = $row['tagID'];
+		}
+		foreach ($tagIDs as $itemID => $itemTagIDs) {
+			$items[$itemID]->setPreloadedData('tagIDs', $itemTagIDs);
 		}
 	}
 	
