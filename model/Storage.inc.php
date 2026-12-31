@@ -1057,6 +1057,7 @@ class Zotero_Storage {
 		catch (Exception $e) {
 			Z_Core::logError("WARNING: $e -- retrying on primary");
 			$institutionalDomainQuota = Zotero_WWW_DB_1::valueQuery($sql, $userID);
+			Zotero_WWW_DB_1::close();
 		}
 		
 		// Get maximum institutional quota by e-mail address
@@ -1066,10 +1067,12 @@ class Zotero_Storage {
 				WHERE userID=? AND validated=1";
 		try {
 			$institutionalEmailQuota = Zotero_WWW_DB_2::valueQuery($sql, $userID);
+			Zotero_WWW_DB_2::close();
 		}
 		catch (Exception $e) {
 			Z_Core::logError("WARNING: $e -- retrying on primary");
 			$institutionalEmailQuota = Zotero_WWW_DB_1::valueQuery($sql, $userID);
+			Zotero_WWW_DB_1::close();
 		}
 		
 		$quota = max($institutionalDomainQuota, $institutionalEmailQuota);

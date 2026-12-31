@@ -499,13 +499,14 @@ class Zotero_Users {
 		// Email
 		if (strpos($q, '@') !== false) {
 			$sql = "SELECT userID FROM users_email WHERE email=?";
-			return Zotero_WWW_DB_2::valueQuery($sql, $q);
 		}
 		// Username
 		else {
 			$sql = "SELECT userID FROM users WHERE username=?";
-			return Zotero_WWW_DB_2::valueQuery($sql, $q);
 		}
+		$userID = Zotero_WWW_DB_2::valueQuery($sql, $q);
+		Zotero_WWW_DB_2::close();
+		return $userID;
 	}
 	
 	
@@ -530,10 +531,12 @@ class Zotero_Users {
 		$sql = "SELECT COUNT(*) FROM users WHERE userID=? AND role = 'deleted'";
 		try {
 			$deleted = Zotero_WWW_DB_2::valueQuery($sql, $userID);
+			Zotero_WWW_DB_2::close();
 		}
 		catch (Exception $e) {
 			Z_Core::logError("WARNING: $e -- retrying on primary");
 			$deleted = Zotero_WWW_DB_1::valueQuery($sql, $userID);
+			Zotero_WWW_DB_1::close();
 		}
 		
 		Z_Core::$MC->set($cacheKey, $deleted ? 1 : 0, 60);
@@ -694,10 +697,12 @@ class Zotero_Users {
 		$sql = "SELECT role='deleted' FROM users WHERE userID=?";
 		try {
 			$deleted = Zotero_WWW_DB_2::valueQuery($sql, $userID);
+			Zotero_WWW_DB_2::close();
 		}
 		catch (Exception $e) {
 			Z_Core::logError("WARNING: $e -- retrying on primary");
 			$deleted = Zotero_WWW_DB_1::valueQuery($sql, $userID);
+			Zotero_WWW_DB_1::close();
 		}
 		if (!$deleted) {
 			throw new Exception("User '$username' has not been deleted in user table");
@@ -779,10 +784,12 @@ class Zotero_Users {
 		$sql = "SELECT username FROM users WHERE userID=?";
 		try {
 			$username = Zotero_WWW_DB_2::valueQuery($sql, $userID);
+			Zotero_WWW_DB_2::close();
 		}
 		catch (Exception $e) {
 			Z_Core::logError("WARNING: $e -- retrying on primary");
 			$username = Zotero_WWW_DB_1::valueQuery($sql, $userID);
+			Zotero_WWW_DB_1::close();
 		}
 		if (!$username) {
 			throw new Exception("User $userID not found", Z_ERROR_USER_NOT_FOUND);

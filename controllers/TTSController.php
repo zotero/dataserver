@@ -818,10 +818,12 @@ class TTSController extends ApiController {
 			. "WHERE userID=? AND validated=1";
 		try {
 			$rows = Zotero_WWW_DB_2::query($sql, [$userID, $userID]);
+			Zotero_WWW_DB_2::close();
 		}
 		catch (Exception $e) {
 			Z_Core::logError("WARNING: $e -- retrying on primary");
 			$rows = Zotero_WWW_DB_1::query($sql, [$userID, $userID]);
+			Zotero_WWW_DB_1::close();
 		}
 		$best = null;
 		foreach ($rows ?: [] as $row) {
